@@ -1,0 +1,31 @@
+{
+  "title": "Horizon: An information-theoretic genome alignment and pangenome graph suite",
+  "description": "Pure-Rust, zero-unsafe whole-genome aligner, variation-graph and bidirected rGFA builder, and HDF5/HAL, GFA, UCSC chain, and PAF systems toolkit using online Beta-Bernoulli BOCPD, Pair-HMM Minimum Description Length scoring, and calibrated Horizon Bubble abstention.",
+  "upload_type": "software",
+  "license": "MIT",
+  "access_right": "open",
+  "version": "0.1.0",
+  "creators": [
+    {
+      "name": "Burhans, Richard",
+      "affiliation": "Department of Biochemistry and Molecular Biology, The Pennsylvania State University",
+      "orcid": "0009-0006-5949-0958"
+    },
+    {
+      "name": "Nekrutenko, Anton",
+      "affiliation": "Department of Biochemistry and Molecular Biology, The Pennsylvania State University",
+      "orcid": "0000-0002-5987-8032"
+    }
+  ],
+  "keywords": [
+    "bioinformatics",
+    "whole-genome alignment",
+    "pangenome graph",
+    "minimum description length",
+    "Bayesian online changepoint detection",
+    "conformal risk control",
+    "HAL",
+    "GFA",
+    "Rust"
+  ]
+}
