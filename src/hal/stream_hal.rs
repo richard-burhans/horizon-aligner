@@ -626,6 +626,7 @@ impl<R: Read + Seek> StreamingHalFile<R> {
         child_idx: usize,
         frag: LiftedFrag,
     ) -> std::io::Result<Vec<LiftedFrag>> {
+        const MAX_PARALOG_RING_HOPS: usize = 1_024;
         let mut out = Vec::new();
         let mut idx = self.find_first_bot_covering(parent_idx, frag.dst_s)?;
         let n_bots = self.genomes[parent_idx].num_bottom_segments;
@@ -650,11 +651,25 @@ impl<R: Read + Seek> StreamingHalFile<R> {
                         (frag.src_s + d_lo, frag.src_s + d_hi)
                     };
                     let mut cur_t = bseg.child_top_idx;
-                    let mut seen_t: [i64; 64] = [-1; 64];
-                    let mut seen_len = 0usize;
-                    while cur_t >= 0 && seen_len < 64 && !seen_t[..seen_len].contains(&cur_t) {
-                        seen_t[seen_len] = cur_t;
-                        seen_len += 1;
+                    let first_t = cur_t;
+                    let mut seen_extra: Vec<i64> = Vec::new();
+                    let mut seen_hops = 0usize;
+                    while cur_t >= 0 {
+                        if seen_hops > 0 && (cur_t == first_t || seen_extra.contains(&cur_t)) {
+                            break;
+                        }
+                        if seen_hops >= MAX_PARALOG_RING_HOPS {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!(
+                                    "HAL paralogy ring exceeded {MAX_PARALOG_RING_HOPS} hops on child genome {child_idx}"
+                                ),
+                            ));
+                        }
+                        if seen_hops > 0 {
+                            seen_extra.push(cur_t);
+                        }
+                        seen_hops += 1;
                         let Some(tseg) = self.read_top_segment(child_idx, cur_t.cast_unsigned())?
                         else {
                             break;
@@ -701,7 +716,7 @@ impl<R: Read + Seek> StreamingHalFile<R> {
         start: u64,
         end: u64,
     ) -> std::io::Result<Vec<LiftedFrag>> {
-        const MAX_ACTIVE_FRAGMENTS: usize = 65_536;
+        const MAX_ACTIVE_FRAGMENTS: usize = 262_144;
         let mut cur = vec![LiftedFrag {
             src_s: start,
             src_e: end,
@@ -719,7 +734,12 @@ impl<R: Read + Seek> StreamingHalFile<R> {
                 };
                 next.extend(projected);
                 if next.len() > MAX_ACTIVE_FRAGMENTS {
-                    break;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "HAL liftover active fragment cap ({MAX_ACTIVE_FRAGMENTS}) exceeded on interval [{start}, {end}); split large query intervals into smaller BED chunks"
+                        ),
+                    ));
                 }
             }
             if next.is_empty() {
@@ -751,9 +771,6 @@ impl<R: Read + Seek> StreamingHalFile<R> {
                 } else {
                     merged.push(f);
                 }
-            }
-            if merged.len() > MAX_ACTIVE_FRAGMENTS {
-                merged.truncate(MAX_ACTIVE_FRAGMENTS);
             }
             cur = merged;
         }

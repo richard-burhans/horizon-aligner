@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use horizon-aligner in your research, please cite it as below."
 title: "Horizon: An information-theoretic genome alignment and pangenome graph suite"
 version: 0.1.0
-date-released: "2026-11-25"
+date-released: "2026-11-28"
 license: MIT
 repository-code: "https://github.com/richard-burhans/horizon-aligner"
 authors:
