@@ -7,8 +7,9 @@ use anyhow::Result;
 use horizon_aligner::coord::IntervalSet;
 use horizon_aligner::dna::base_to_idx;
 use horizon_aligner::{
-    AlignConfig, ContigIndex, ProgressLogger, align_contig_pair_runs, format_maf_blocks_runs,
-    parse_two_row_maf_blocks, prepare_contig_index_owned, select_top_k_pairs, shared_seed_count,
+    AlignConfig, ContigIndex, MAF_HEADER, ProgressLogger, align_contig_pair_runs,
+    format_maf_blocks_runs, parse_two_row_maf_blocks, prepare_contig_index_owned,
+    select_top_k_pairs, shared_seed_count, strip_maf_header,
 };
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -355,6 +356,39 @@ pub(crate) fn mark_uncovered_hinge_contigs(
     need_contig
 }
 
+fn collect_rescue_pairs(
+    cons_indices: &[(String, ContigIndex)],
+    qry_indices: &[(String, ContigIndex)],
+    rescue_top_k: usize,
+    min_shared_seeds: usize,
+) -> Vec<(usize, usize)> {
+    let top_mask = (rescue_top_k > 0)
+        .then(|| select_top_k_pairs(cons_indices, qry_indices, rescue_top_k, min_shared_seeds));
+    let mut pairs = Vec::new();
+    for xi in 0..cons_indices.len() {
+        for yi in 0..qry_indices.len() {
+            let keep = if let Some(mask) = &top_mask {
+                mask[xi][yi]
+            } else {
+                shared_seed_count(&cons_indices[xi].1, &qry_indices[yi].1) >= min_shared_seeds
+            };
+            if keep {
+                pairs.push((xi, yi));
+            }
+        }
+    }
+    pairs
+}
+
+fn append_consensus_maf(cons_maf_by_sp: &mut HashMap<usize, String>, sp: usize, maf: &str) {
+    if !maf.is_empty() {
+        cons_maf_by_sp
+            .entry(sp)
+            .or_insert_with(|| String::from(MAF_HEADER))
+            .push_str(strip_maf_header(maf));
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn run_ancestral_consensus_rescue(
     store: &SpeciesStore,
@@ -432,30 +466,15 @@ pub(crate) fn run_ancestral_consensus_rescue(
             let jobs: Vec<(usize, usize, usize)> = low_cov_species
                 .par_iter()
                 .flat_map(|&k| {
-                    let qry_indices = &indexed[k].1;
-                    let top_mask = (rescue_top_k > 0).then(|| {
-                        select_top_k_pairs(
-                            &cons_indices,
-                            qry_indices,
-                            rescue_top_k,
-                            MIN_SHARED_SEEDS,
-                        )
-                    });
-                    let mut sp_jobs = Vec::new();
-                    for xi in 0..cons_indices.len() {
-                        for yi in 0..qry_indices.len() {
-                            let keep = if let Some(mask) = &top_mask {
-                                mask[xi][yi]
-                            } else {
-                                shared_seed_count(&cons_indices[xi].1, &qry_indices[yi].1)
-                                    >= MIN_SHARED_SEEDS
-                            };
-                            if keep {
-                                sp_jobs.push((k, xi, yi));
-                            }
-                        }
-                    }
-                    sp_jobs
+                    collect_rescue_pairs(
+                        &cons_indices,
+                        &indexed[k].1,
+                        rescue_top_k,
+                        MIN_SHARED_SEEDS,
+                    )
+                    .into_iter()
+                    .map(move |(xi, yi)| (k, xi, yi))
+                    .collect::<Vec<_>>()
                 })
                 .collect();
 
@@ -494,15 +513,7 @@ pub(crate) fn run_ancestral_consensus_rescue(
                 .collect::<Result<Vec<_>>>()?;
 
             for (k, maf) in job_results {
-                if !maf.is_empty() {
-                    let body = maf
-                        .strip_prefix("##maf version=1 scoring=horizon_mdl\n")
-                        .unwrap_or(&maf);
-                    cons_maf_by_sp
-                        .entry(k)
-                        .or_insert_with(|| String::from("##maf version=1 scoring=horizon_mdl\n"))
-                        .push_str(body);
-                }
+                append_consensus_maf(&mut cons_maf_by_sp, k, &maf);
             }
         } else {
             // Streaming mode: index & align one low-coverage species at a time across all threads.
@@ -514,23 +525,12 @@ pub(crate) fn run_ancestral_consensus_rescue(
             for &k in &low_cov_species {
                 let sp_k = store.load_streaming_species(k)?;
                 let qry_indices = &sp_k.1;
-                let top_mask = (rescue_top_k > 0).then(|| {
-                    select_top_k_pairs(&cons_indices, qry_indices, rescue_top_k, MIN_SHARED_SEEDS)
-                });
-                let mut sp_jobs = Vec::new();
-                for xi in 0..cons_indices.len() {
-                    for yi in 0..qry_indices.len() {
-                        let keep = if let Some(mask) = &top_mask {
-                            mask[xi][yi]
-                        } else {
-                            shared_seed_count(&cons_indices[xi].1, &qry_indices[yi].1)
-                                >= MIN_SHARED_SEEDS
-                        };
-                        if keep {
-                            sp_jobs.push((xi, yi));
-                        }
-                    }
-                }
+                let sp_jobs = collect_rescue_pairs(
+                    &cons_indices,
+                    qry_indices,
+                    rescue_top_k,
+                    MIN_SHARED_SEEDS,
+                );
                 let sp_results: Vec<String> = sp_jobs
                     .par_iter()
                     .map(|&(xi, yi)| {
@@ -554,17 +554,7 @@ pub(crate) fn run_ancestral_consensus_rescue(
                     })
                     .collect::<Result<Vec<_>>>()?;
                 for maf in sp_results {
-                    if !maf.is_empty() {
-                        let body = maf
-                            .strip_prefix("##maf version=1 scoring=horizon_mdl\n")
-                            .unwrap_or(&maf);
-                        cons_maf_by_sp
-                            .entry(k)
-                            .or_insert_with(|| {
-                                String::from("##maf version=1 scoring=horizon_mdl\n")
-                            })
-                            .push_str(body);
-                    }
+                    append_consensus_maf(&mut cons_maf_by_sp, k, &maf);
                 }
             }
         }

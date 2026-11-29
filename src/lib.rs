@@ -31,15 +31,15 @@ pub use bocpd::bocpd_gc_profile;
 pub use coord::{Interval, IntervalSet, Strand};
 pub use dna::{base_to_idx, complement_base, revcomp, revcomp_preserve_case};
 pub use formats::{
-    HnexArchive, HnexBlock, HnexBubble, HnexBubbleSpan, HnexRow, HnexSeqMeta, MafRow,
+    HnexArchive, HnexBlock, HnexBubble, HnexBubbleSpan, HnexRow, HnexSeqMeta, MAF_HEADER, MafRow,
     ResolvedDuplications, UcscChain, UcscChainBlock, UcscNetFill, UcscNetGap, UcscTargetNet,
     build_ucsc_chains, build_ucsc_nets, format_gfa_blocks_runs, format_gfa_paralog_tags,
     format_gfa_summary_runs, format_maf_blocks_runs, format_maf_blocks_runs_avoiding_gaps,
     format_ucsc_chains, format_ucsc_nets, matches_sample_prefix, parse_maf_s_line,
     parse_two_row_maf_blocks, parse_ucsc_chains, parse_ucsc_chains_reader,
     prune_resolved_dup_clusters, read_fasta_contigs, read_vm_hwm_kb, read_vm_hwm_mb,
-    resolve_alignment_duplications_mdl, strip_sample_prefix, write_ucsc_chain_and_net_files,
-    write_ucsc_chains, write_ucsc_nets,
+    resolve_alignment_duplications_mdl, strip_maf_header, strip_sample_prefix,
+    write_ucsc_chain_and_net_files, write_ucsc_chains, write_ucsc_nets,
 };
 pub use io_util::{AtomicTempFile, ProgressLogger};
 pub use mdl::{
@@ -69,6 +69,7 @@ pub use seeding::{
     local_w9_subchain, merge_contig_sketches, prepare_contig_index, prepare_contig_index_owned,
     select_auto_hinges_eisenstein, select_top_k_for_target_refs, select_top_k_pairs,
     shared_seed_count, sketch_jaccard, tantan_mask, tantan_posterior_probs,
+    tantan_softmask_in_place,
 };
 
 use thiserror::Error;

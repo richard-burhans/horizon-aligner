@@ -11,10 +11,10 @@ use horizon_aligner::tba::{
     run_tba_tree_merge_lazy, similarity_submatrix, tba_project_tips_onto_blockset,
 };
 use horizon_aligner::{
-    AlignConfig, ContigIndex, ProgressLogger, TantanConfig, adaptive_top_k_for_fragmentation,
-    align_contig_pair_runs, format_maf_blocks_runs, merge_contig_sketches,
-    prepare_contig_index_owned, read_fasta_contigs, select_top_k_pairs, shared_seed_count,
-    sketch_jaccard, tantan_mask,
+    AlignConfig, ContigIndex, MAF_HEADER, ProgressLogger, TantanConfig,
+    adaptive_top_k_for_fragmentation, align_contig_pair_runs, format_maf_blocks_runs,
+    merge_contig_sketches, prepare_contig_index_owned, read_fasta_contigs, select_top_k_pairs,
+    shared_seed_count, sketch_jaccard, strip_maf_header, tantan_softmask_in_place,
 };
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -141,10 +141,7 @@ pub(crate) fn align_species_pair_direct(
         };
         let maf_body = want_maf.then(|| {
             let chunk = format_maf_blocks_runs(nx, sx.len(), ny, sy.len(), sx, sy, &aln);
-            chunk
-                .strip_prefix("##maf version=1 scoring=horizon_mdl\n")
-                .unwrap_or(&chunk)
-                .to_owned()
+            strip_maf_header(&chunk).to_owned()
         });
         Ok((blks, maf_body))
     };
@@ -170,7 +167,7 @@ pub(crate) fn align_species_pair_direct(
         let (tmp_guard, buf_w) = AtomicTempFile::create_exclusive(out_p)?;
         if use_gz {
             let mut gz = GzEncoder::new(buf_w, Compression::fast());
-            gz.write_all(b"##maf version=1 scoring=horizon_mdl\n")?;
+            gz.write_all(MAF_HEADER.as_bytes())?;
             for (blks, body_opt) in chunks {
                 all_blocks.extend(blks);
                 if let Some(body) = body_opt {
@@ -182,7 +179,7 @@ pub(crate) fn align_species_pair_direct(
             drop(buf_w);
         } else {
             let mut w = buf_w;
-            w.write_all(b"##maf version=1 scoring=horizon_mdl\n")?;
+            w.write_all(MAF_HEADER.as_bytes())?;
             for (blks, body_opt) in chunks {
                 all_blocks.extend(blks);
                 if let Some(body) = body_opt {
@@ -283,12 +280,7 @@ fn load_pairwise_from_dir(
 
 pub(crate) fn apply_optional_tantan(mut seq: Vec<u8>, enable: bool) -> Vec<u8> {
     if enable {
-        let mask = tantan_mask(&seq, &TantanConfig::default());
-        for (b, m) in seq.iter_mut().zip(mask) {
-            if m {
-                b.make_ascii_lowercase();
-            }
-        }
+        tantan_softmask_in_place(&mut seq, &TantanConfig::default());
     }
     seq
 }

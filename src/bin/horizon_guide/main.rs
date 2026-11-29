@@ -292,14 +292,10 @@ fn run_progressive_alignments(
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let mut maf_by_sp: Vec<String> =
-        vec![String::from("##maf version=1 scoring=horizon_mdl\n"); indexed.len()];
+    let mut maf_by_sp: Vec<String> = vec![String::from(horizon_aligner::MAF_HEADER); indexed.len()];
     for (sp_i, maf) in job_results {
         if !maf.is_empty() {
-            let body = maf
-                .strip_prefix("##maf version=1 scoring=horizon_mdl\n")
-                .unwrap_or(&maf);
-            maf_by_sp[sp_i].push_str(body);
+            maf_by_sp[sp_i].push_str(horizon_aligner::strip_maf_header(&maf));
         }
     }
 
@@ -474,13 +470,11 @@ fn run_streaming_alignments(
         if cli.write_hal {
             hal_query_indices.push(sp_i);
         }
-        let mut sp_maf = String::from("##maf version=1 scoring=horizon_mdl\n");
+        let mut sp_maf = String::from(horizon_aligner::MAF_HEADER);
         let mut n_blocks = 0usize;
         for (maf, hblks) in job_results {
             if !maf.is_empty() {
-                let body = maf
-                    .strip_prefix("##maf version=1 scoring=horizon_mdl\n")
-                    .unwrap_or(&maf);
+                let body = horizon_aligner::strip_maf_header(&maf);
                 n_blocks += body.matches("\na ").count() + usize::from(body.starts_with("a "));
                 sp_maf.push_str(body);
             }

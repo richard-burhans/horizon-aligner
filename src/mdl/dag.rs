@@ -130,141 +130,84 @@ impl GraphAlignment {
 /// `(node_pos_opt, query_pos_opt, sub_bits, post_prob)` column record for DAG traceback.
 type DagCol = (Option<(usize, usize)>, Option<usize>, f64, f64);
 
-/// Align `seq_y` against a topologically ordered sequence DAG `nodes` using
-/// normalized Pair-HMM MDL + BOCPD DP with Forward-Backward posterior gating.
-#[must_use]
-#[allow(
-    clippy::too_many_lines,
-    clippy::similar_names,
-    clippy::many_single_char_names
-)]
-pub fn align_seq_to_dag_mdl(
+/// Precomputed log-space Pair-HMM transition weights for DAG forward/backward passes.
+#[derive(Clone, Copy)]
+struct DagHmmLog {
+    id_prior: f64,
+    ln2: f64,
+    go: f64,
+    ge: f64,
+    ge_bits: f64,
+    mm_ln: f64,
+    im_ln: f64,
+}
+
+impl DagHmmLog {
+    fn from_params(params: &HmmParams) -> Self {
+        let NormalizedHmmParams {
+            id_prior,
+            go_bits,
+            ge_bits,
+            mm_bits,
+            im_bits,
+            ..
+        } = params.normalized();
+        let ln2 = 2.0_f64.ln();
+        Self {
+            id_prior,
+            ln2,
+            go: go_bits * ln2,
+            ge: ge_bits * ln2,
+            ge_bits,
+            mm_ln: mm_bits * ln2,
+            im_ln: im_bits * ln2,
+        }
+    }
+}
+
+fn alloc_dag_grids(template: &[DagBandGrid]) -> Option<Vec<DagBandGrid>> {
+    template
+        .iter()
+        .map(|g| DagBandGrid::new(std::sync::Arc::clone(&g.bounds), g.data.len(), NEG_INF))
+        .collect()
+}
+
+/// Forward pass over topologically ordered DAG nodes returning `(fm, sub_grids, z_fwd)`.
+#[allow(clippy::too_many_arguments, clippy::similar_names)]
+fn dag_forward_pass(
     nodes: &[GraphNode],
     seq_y: &[u8],
-    params: &HmmParams,
-    min_block_bits: f64,
-) -> GraphAlignment {
-    let m = seq_y.len();
-    if nodes.is_empty() || m == 0 {
-        return GraphAlignment::abstained(m);
-    }
-
+    unique_preds: &[Vec<usize>],
+    succs: &[Vec<usize>],
+    node_plans: Vec<NodePlan>,
+    pi_nodes: &[Vec<[f64; 4]>],
+    pi_y: &[[f64; 4]],
+    hmm: DagHmmLog,
+) -> Option<(Vec<DagBandGrid>, Vec<DagBandGrid>, f64)> {
     let num_nodes = nodes.len();
-    let mut unique_preds: Vec<Vec<usize>> = vec![Vec::new(); num_nodes];
-    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); num_nodes];
-    for (u, node) in nodes.iter().enumerate() {
-        for &p in &node.preds {
-            if p >= u {
-                return GraphAlignment::abstained(m);
-            }
-            if !unique_preds[u].contains(&p) {
-                unique_preds[u].push(p);
-                succs[p].push(u);
-            }
-        }
-    }
-
-    let mut start_min = vec![0usize; num_nodes];
-    let mut start_max = vec![0usize; num_nodes];
-    for u in 0..num_nodes {
-        let mut mn = usize::MAX;
-        let mut mx = 0usize;
-        let mut has_pred = false;
-        for &p in &nodes[u].preds {
-            has_pred = true;
-            mn = mn.min(start_min[p] + nodes[p].seq.len());
-            mx = mx.max(start_max[p] + nodes[p].seq.len());
-        }
-        if has_pred {
-            start_min[u] = mn;
-            start_max[u] = mx;
-        }
-    }
-    let mut rem_min = vec![0usize; num_nodes];
-    let mut rem_max = vec![0usize; num_nodes];
-    for u in (0..num_nodes).rev() {
-        let nu = nodes[u].seq.len();
-        if succs[u].is_empty() {
-            rem_min[u] = nu;
-            rem_max[u] = nu;
-        } else {
-            let mut mn = usize::MAX;
-            let mut mx = 0usize;
-            for &s in &succs[u] {
-                mn = mn.min(rem_min[s]);
-                mx = mx.max(rem_max[s]);
-            }
-            rem_min[u] = nu + mn;
-            rem_max[u] = nu + mx;
-        }
-    }
-
-    let mut node_plans: Vec<NodePlan> = Vec::with_capacity(num_nodes);
-    let mut total_cells = 0usize;
-    for (u, nd) in nodes.iter().enumerate() {
-        let Some((bounds, cells)) = build_node_bounds(
-            nd.seq.len(),
-            start_min[u],
-            start_max[u],
-            rem_min[u],
-            rem_max[u],
-            m,
-        ) else {
-            return GraphAlignment::abstained(m);
-        };
-        let Some(next_total) = total_cells.checked_add(cells) else {
-            return GraphAlignment::abstained(m);
-        };
-        if next_total > MAX_DAG_DP_CELLS {
-            return GraphAlignment::abstained(m);
-        }
-        total_cells = next_total;
-        node_plans.push((bounds.into(), cells));
-    }
-
-    let mut bocpd_scratch = BocpdScratch::default();
-    let mut gc_buf = Vec::new();
-    bocpd_gc_profile_into(seq_y, 1.0 / 120.0, 80, &mut bocpd_scratch, &mut gc_buf);
-    let pi_y: Vec<[f64; 4]> = gc_buf.iter().copied().map(base_probs).collect();
-    let mut pi_nodes: Vec<Vec<[f64; 4]>> = Vec::with_capacity(num_nodes);
-    for nd in nodes {
-        bocpd_gc_profile_into(&nd.seq, 1.0 / 120.0, 80, &mut bocpd_scratch, &mut gc_buf);
-        pi_nodes.push(gc_buf.iter().copied().map(base_probs).collect());
-    }
-
-    let NormalizedHmmParams {
-        id_prior,
-        go_bits,
-        ge_bits,
-        mm_bits,
-        im_bits,
-        ..
-    } = params.normalized();
-
-    let ln2 = 2.0_f64.ln();
-    let go = go_bits * ln2;
-    let ge = ge_bits * ln2;
-    let mm_ln = mm_bits * ln2;
-    let im_ln = im_bits * ln2;
-
+    let m = seq_y.len();
     let mut fm: Vec<DagBandGrid> = Vec::with_capacity(num_nodes);
     let mut fix: Vec<DagBandGrid> = Vec::with_capacity(num_nodes);
     let mut fiy: Vec<DagBandGrid> = Vec::with_capacity(num_nodes);
     let mut sub_grids: Vec<DagBandGrid> = Vec::with_capacity(num_nodes);
 
     for (bounds, cells) in node_plans {
-        let (Some(g_fm), Some(g_fix), Some(g_fiy), Some(g_sub)) = (
-            DagBandGrid::new(std::sync::Arc::clone(&bounds), cells, NEG_INF),
-            DagBandGrid::new(std::sync::Arc::clone(&bounds), cells, NEG_INF),
-            DagBandGrid::new(std::sync::Arc::clone(&bounds), cells, NEG_INF),
-            DagBandGrid::new(bounds, cells, 0.0),
-        ) else {
-            return GraphAlignment::abstained(m);
-        };
-        fm.push(g_fm);
-        fix.push(g_fix);
-        fiy.push(g_fiy);
-        sub_grids.push(g_sub);
+        fm.push(DagBandGrid::new(
+            std::sync::Arc::clone(&bounds),
+            cells,
+            NEG_INF,
+        )?);
+        fix.push(DagBandGrid::new(
+            std::sync::Arc::clone(&bounds),
+            cells,
+            NEG_INF,
+        )?);
+        fiy.push(DagBandGrid::new(
+            std::sync::Arc::clone(&bounds),
+            cells,
+            NEG_INF,
+        )?);
+        sub_grids.push(DagBandGrid::new(bounds, cells, 0.0)?);
     }
 
     for u in 0..num_nodes {
@@ -272,11 +215,15 @@ pub fn align_seq_to_dag_mdl(
         let (j0_lo, j0_hi) = fm[u].row_range(0);
         if unique_preds[u].is_empty() {
             fm[u].set(0, 0, 0.0);
+            for j in (j0_lo.max(1))..=j0_hi {
+                let cur = fiy[u].get(0, j);
+                let from_left =
+                    logsumexp2(fm[u].get(0, j - 1) + hmm.go, fiy[u].get(0, j - 1) + hmm.ge);
+                fiy[u].set(0, j, logsumexp2(cur, from_left));
+            }
         } else {
             for j in j0_lo..=j0_hi {
-                let mut sum_fm = NEG_INF;
-                let mut sum_fix = NEG_INF;
-                let mut sum_fiy = NEG_INF;
+                let (mut sum_fm, mut sum_fix, mut sum_fiy) = (NEG_INF, NEG_INF, NEG_INF);
                 for &p in &unique_preds[u] {
                     let pend = nodes[p].seq.len();
                     sum_fm = logsumexp2(sum_fm, fm[p].get(pend, j));
@@ -289,38 +236,29 @@ pub fn align_seq_to_dag_mdl(
             }
         }
 
-        if unique_preds[u].is_empty() {
-            for j in (j0_lo.max(1))..=j0_hi {
-                let cur = fiy[u].get(0, j);
-                let from_left = logsumexp2(fm[u].get(0, j - 1) + go, fiy[u].get(0, j - 1) + ge);
-                fiy[u].set(0, j, logsumexp2(cur, from_left));
-            }
-        }
-
         for i in 1..=nu {
             let (j_lo, j_hi) = fm[u].row_range(i);
             for j in j_lo..=j_hi {
-                let v_fix = logsumexp2(fm[u].get(i - 1, j) + go, fix[u].get(i - 1, j) + ge);
+                let v_fix = logsumexp2(fm[u].get(i - 1, j) + hmm.go, fix[u].get(i - 1, j) + hmm.ge);
                 fix[u].set(i, j, v_fix);
-
                 if j > 0 {
-                    let v_fiy = logsumexp2(fm[u].get(i, j - 1) + go, fiy[u].get(i, j - 1) + ge);
+                    let v_fiy =
+                        logsumexp2(fm[u].get(i, j - 1) + hmm.go, fiy[u].get(i, j - 1) + hmm.ge);
                     fiy[u].set(i, j, v_fiy);
-
                     let sb = joint_pair_bits(
                         nodes[u].seq[i - 1],
                         seq_y[j - 1],
                         pi_nodes[u][i - 1],
                         pi_y[j - 1],
-                        id_prior,
+                        hmm.id_prior,
                     );
                     sub_grids[u].set(i, j, sb);
                     let prev_fm = logsumexp3(
-                        fm[u].get(i - 1, j - 1) + mm_ln,
-                        fix[u].get(i - 1, j - 1) + im_ln,
-                        fiy[u].get(i - 1, j - 1) + im_ln,
+                        fm[u].get(i - 1, j - 1) + hmm.mm_ln,
+                        fix[u].get(i - 1, j - 1) + hmm.im_ln,
+                        fiy[u].get(i - 1, j - 1) + hmm.im_ln,
                     );
-                    fm[u].set(i, j, prev_fm + sb * ln2);
+                    fm[u].set(i, j, prev_fm + sb * hmm.ln2);
                 }
             }
         }
@@ -336,36 +274,24 @@ pub fn align_seq_to_dag_mdl(
             );
         }
     }
-    let score_bits = z_fwd / ln2;
+    Some((fm, sub_grids, z_fwd))
+}
 
-    if z_fwd <= NEG_INF * 0.5 {
-        return GraphAlignment {
-            path_nodes: Vec::new(),
-            kept_pairs: Vec::new(),
-            bubbles: usize::from(m >= 6),
-            score_bits,
-        };
-    }
-
-    drop(fix);
-    drop(fiy);
-
-    let alloc_like = |template: &[DagBandGrid]| -> Option<Vec<DagBandGrid>> {
-        template
-            .iter()
-            .map(|g| DagBandGrid::new(std::sync::Arc::clone(&g.bounds), g.data.len(), NEG_INF))
-            .collect()
-    };
-    let (Some(mut bm), Some(mut bix), Some(mut biy)) =
-        (alloc_like(&fm), alloc_like(&fm), alloc_like(&fm))
-    else {
-        return GraphAlignment {
-            path_nodes: Vec::new(),
-            kept_pairs: Vec::new(),
-            bubbles: usize::from(m >= 6),
-            score_bits,
-        };
-    };
+/// Backward pass over reversed topological order returning match-state backward grids `bm`.
+#[allow(clippy::similar_names)]
+fn dag_backward_pass(
+    nodes: &[GraphNode],
+    m: usize,
+    unique_preds: &[Vec<usize>],
+    succs: &[Vec<usize>],
+    fm: &[DagBandGrid],
+    sub_grids: &[DagBandGrid],
+    hmm: DagHmmLog,
+) -> Option<Vec<DagBandGrid>> {
+    let num_nodes = nodes.len();
+    let mut bm = alloc_dag_grids(fm)?;
+    let mut bix = alloc_dag_grids(fm)?;
+    let mut biy = alloc_dag_grids(fm)?;
 
     for u in (0..num_nodes).rev() {
         let nu = nodes[u].seq.len();
@@ -376,9 +302,7 @@ pub fn align_seq_to_dag_mdl(
         } else {
             let (j_lo, j_hi) = bm[u].row_range(nu);
             for j in j_lo..=j_hi {
-                let mut s_bm = NEG_INF;
-                let mut s_bix = NEG_INF;
-                let mut s_biy = NEG_INF;
+                let (mut s_bm, mut s_bix, mut s_biy) = (NEG_INF, NEG_INF, NEG_INF);
                 for &s in &succs[u] {
                     s_bm = logsumexp2(s_bm, bm[s].get(0, j));
                     s_bix = logsumexp2(s_bix, bix[s].get(0, j));
@@ -398,30 +322,22 @@ pub fn align_seq_to_dag_mdl(
                 }
                 let m_next = if i < nu && j < m {
                     let sb = sub_grids[u].get(i + 1, j + 1);
-                    bm[u].get(i + 1, j + 1) + sb * ln2
+                    bm[u].get(i + 1, j + 1) + sb * hmm.ln2
                 } else {
                     NEG_INF
                 };
-                let ix_open = if i < nu {
-                    bix[u].get(i + 1, j) + go
+                let (ix_open, ix_ext) = if i < nu {
+                    let v = bix[u].get(i + 1, j);
+                    (v + hmm.go, v + hmm.ge)
                 } else {
-                    NEG_INF
-                };
-                let ix_ext = if i < nu {
-                    bix[u].get(i + 1, j) + ge
-                } else {
-                    NEG_INF
+                    (NEG_INF, NEG_INF)
                 };
                 let allow_iy = i > 0 || unique_preds[u].is_empty();
-                let iy_open = if allow_iy && j < m {
-                    biy[u].get(i, j + 1) + go
+                let (iy_open, iy_ext) = if allow_iy && j < m {
+                    let v = biy[u].get(i, j + 1);
+                    (v + hmm.go, v + hmm.ge)
                 } else {
-                    NEG_INF
-                };
-                let iy_ext = if allow_iy && j < m {
-                    biy[u].get(i, j + 1) + ge
-                } else {
-                    NEG_INF
+                    (NEG_INF, NEG_INF)
                 };
                 let cur_bm = bm[u].get(i, j);
                 let cur_bix = bix[u].get(i, j);
@@ -429,26 +345,43 @@ pub fn align_seq_to_dag_mdl(
                 bm[u].set(
                     i,
                     j,
-                    logsumexp2(cur_bm, logsumexp3(m_next + mm_ln, ix_open, iy_open)),
+                    logsumexp2(cur_bm, logsumexp3(m_next + hmm.mm_ln, ix_open, iy_open)),
                 );
                 bix[u].set(
                     i,
                     j,
-                    logsumexp2(cur_bix, logsumexp2(m_next + im_ln, ix_ext)),
+                    logsumexp2(cur_bix, logsumexp2(m_next + hmm.im_ln, ix_ext)),
                 );
                 biy[u].set(
                     i,
                     j,
-                    logsumexp2(cur_biy, logsumexp2(m_next + im_ln, iy_ext)),
+                    logsumexp2(cur_biy, logsumexp2(m_next + hmm.im_ln, iy_ext)),
                 );
             }
         }
     }
-    drop(bix);
-    drop(biy);
+    Some(bm)
+}
 
-    // Pure Forward-Backward MEA decoding over the DAG:
-    // reuse `fm[u]` for MEA cumulative score and `bm[u]` for posterior match probability.
+/// Forward-Backward MEA decoding and traceback over the DAG (reusing `fm`/`bm` in place).
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::similar_names,
+    clippy::many_single_char_names
+)]
+fn dag_mea_decode_and_traceback(
+    nodes: &[GraphNode],
+    m: usize,
+    unique_preds: &[Vec<usize>],
+    succs: &[Vec<usize>],
+    fm: &mut [DagBandGrid],
+    bm: &mut [DagBandGrid],
+    sub_grids: &[DagBandGrid],
+    z_fwd: f64,
+    ge_bits: f64,
+) -> Option<(Vec<usize>, Vec<DagCol>)> {
+    let num_nodes = nodes.len();
     for u in 0..num_nodes {
         let nu = nodes[u].seq.len();
         let (j0_lo, j0_hi) = fm[u].row_range(0);
@@ -506,14 +439,8 @@ pub fn align_seq_to_dag_mdl(
             }
         }
     }
-
     if best_mea <= NEG_INF * 0.5 {
-        return GraphAlignment {
-            path_nodes: Vec::new(),
-            kept_pairs: Vec::new(),
-            bubbles: usize::from(m >= 6),
-            score_bits,
-        };
+        return None;
     }
 
     let mut raw_cols: Vec<DagCol> = Vec::new();
@@ -525,14 +452,10 @@ pub fn align_seq_to_dag_mdl(
     loop {
         if i == 0 {
             let cur = fm[u].get(0, j);
-            let mut switched_pred = None;
-            for &p in &unique_preds[u] {
-                if (fm[p].get(nodes[p].seq.len(), j) - cur).abs() < 1e-9 {
-                    switched_pred = Some(p);
-                    break;
-                }
-            }
-            if let Some(p) = switched_pred {
+            if let Some(&p) = unique_preds[u]
+                .iter()
+                .find(|&&p| (fm[p].get(nodes[p].seq.len(), j) - cur).abs() < 1e-9)
+            {
                 u = p;
                 i = nodes[u].seq.len();
                 path_nodes.push(u);
@@ -575,6 +498,169 @@ pub fn align_seq_to_dag_mdl(
 
     raw_cols.reverse();
     path_nodes.reverse();
+    Some((path_nodes, raw_cols))
+}
+
+struct DagPlan {
+    unique_preds: Vec<Vec<usize>>,
+    succs: Vec<Vec<usize>>,
+    node_plans: Vec<NodePlan>,
+}
+
+/// Validate topological ordering, compute min/max prefix & suffix lengths, and plan per-node
+/// adaptive bands within [`MAX_DAG_DP_CELLS`].
+fn plan_dag_topology_and_bands(nodes: &[GraphNode], m: usize) -> Option<DagPlan> {
+    let num_nodes = nodes.len();
+    let mut unique_preds: Vec<Vec<usize>> = vec![Vec::new(); num_nodes];
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); num_nodes];
+    for (u, node) in nodes.iter().enumerate() {
+        for &p in &node.preds {
+            if p >= u {
+                return None;
+            }
+            if !unique_preds[u].contains(&p) {
+                unique_preds[u].push(p);
+                succs[p].push(u);
+            }
+        }
+    }
+
+    let mut start_min = vec![0usize; num_nodes];
+    let mut start_max = vec![0usize; num_nodes];
+    for u in 0..num_nodes {
+        let (mut mn, mut mx, mut has_pred) = (usize::MAX, 0usize, false);
+        for &p in &nodes[u].preds {
+            has_pred = true;
+            mn = mn.min(start_min[p] + nodes[p].seq.len());
+            mx = mx.max(start_max[p] + nodes[p].seq.len());
+        }
+        if has_pred {
+            start_min[u] = mn;
+            start_max[u] = mx;
+        }
+    }
+    let mut rem_min = vec![0usize; num_nodes];
+    let mut rem_max = vec![0usize; num_nodes];
+    for u in (0..num_nodes).rev() {
+        let nu = nodes[u].seq.len();
+        if succs[u].is_empty() {
+            rem_min[u] = nu;
+            rem_max[u] = nu;
+        } else {
+            let (mut mn, mut mx) = (usize::MAX, 0usize);
+            for &s in &succs[u] {
+                mn = mn.min(rem_min[s]);
+                mx = mx.max(rem_max[s]);
+            }
+            rem_min[u] = nu + mn;
+            rem_max[u] = nu + mx;
+        }
+    }
+
+    let mut node_plans: Vec<NodePlan> = Vec::with_capacity(num_nodes);
+    let mut total_cells = 0usize;
+    for (u, nd) in nodes.iter().enumerate() {
+        let (bounds, cells) = build_node_bounds(
+            nd.seq.len(),
+            start_min[u],
+            start_max[u],
+            rem_min[u],
+            rem_max[u],
+            m,
+        )?;
+        let next_total = total_cells.checked_add(cells)?;
+        if next_total > MAX_DAG_DP_CELLS {
+            return None;
+        }
+        total_cells = next_total;
+        node_plans.push((bounds.into(), cells));
+    }
+
+    Some(DagPlan {
+        unique_preds,
+        succs,
+        node_plans,
+    })
+}
+
+/// Align `seq_y` against a topologically ordered sequence DAG `nodes` using
+/// normalized Pair-HMM MDL + BOCPD DP with Forward-Backward posterior gating.
+#[must_use]
+pub fn align_seq_to_dag_mdl(
+    nodes: &[GraphNode],
+    seq_y: &[u8],
+    params: &HmmParams,
+    min_block_bits: f64,
+) -> GraphAlignment {
+    let m = seq_y.len();
+    if nodes.is_empty() || m == 0 {
+        return GraphAlignment::abstained(m);
+    }
+
+    let Some(DagPlan {
+        unique_preds,
+        succs,
+        node_plans,
+    }) = plan_dag_topology_and_bands(nodes, m)
+    else {
+        return GraphAlignment::abstained(m);
+    };
+
+    let mut bocpd_scratch = BocpdScratch::default();
+    let mut gc_buf = Vec::new();
+    bocpd_gc_profile_into(seq_y, 1.0 / 120.0, 80, &mut bocpd_scratch, &mut gc_buf);
+    let pi_y: Vec<[f64; 4]> = gc_buf.iter().copied().map(base_probs).collect();
+    let mut pi_nodes: Vec<Vec<[f64; 4]>> = Vec::with_capacity(nodes.len());
+    for nd in nodes {
+        bocpd_gc_profile_into(&nd.seq, 1.0 / 120.0, 80, &mut bocpd_scratch, &mut gc_buf);
+        pi_nodes.push(gc_buf.iter().copied().map(base_probs).collect());
+    }
+
+    let hmm = DagHmmLog::from_params(params);
+    let Some((mut fm, sub_grids, z_fwd)) = dag_forward_pass(
+        nodes,
+        seq_y,
+        &unique_preds,
+        &succs,
+        node_plans,
+        &pi_nodes,
+        &pi_y,
+        hmm,
+    ) else {
+        return GraphAlignment::abstained(m);
+    };
+    let score_bits = z_fwd / hmm.ln2;
+    if z_fwd <= NEG_INF * 0.5 {
+        return GraphAlignment {
+            score_bits,
+            ..GraphAlignment::abstained(m)
+        };
+    }
+
+    let Some(mut bm) = dag_backward_pass(nodes, m, &unique_preds, &succs, &fm, &sub_grids, hmm)
+    else {
+        return GraphAlignment {
+            score_bits,
+            ..GraphAlignment::abstained(m)
+        };
+    };
+
+    let Some((path_nodes, raw_cols)) = dag_mea_decode_and_traceback(
+        nodes,
+        m,
+        &unique_preds,
+        &succs,
+        &mut fm,
+        &mut bm,
+        &sub_grids,
+        z_fwd,
+        hmm.ge_bits,
+    ) else {
+        return GraphAlignment {
+            score_bits,
+            ..GraphAlignment::abstained(m)
+        };
+    };
 
     let mut abstain = Vec::new();
     let dip_floor_bits = super::dp::dip_floor_bits_for_identity(params.identity_prior);

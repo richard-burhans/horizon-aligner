@@ -19,8 +19,11 @@ pub(crate) use dup_resolve::collect_windowed_duplications;
 pub use dup_resolve::{
     ResolvedDuplications, prune_resolved_dup_clusters, resolve_alignment_duplications_mdl,
 };
+pub use maf::{
+    MAF_HEADER, MafRow, for_each_maf_stanza_reader, parse_maf_s_line, parse_two_row_maf_blocks,
+    strip_maf_header,
+};
 pub(crate) use maf::{MAX_MAF_LINE_BYTES, for_each_maf_stanza};
-pub use maf::{MafRow, for_each_maf_stanza_reader, parse_maf_s_line, parse_two_row_maf_blocks};
 use std::fmt::Write as _;
 
 /// Read peak resident memory (`VmHWM` in KiB) from `/proc/self/status` on Linux.
@@ -175,7 +178,7 @@ pub fn format_maf_blocks_runs_avoiding_gaps(
     forbidden_x: Option<&crate::coord::IntervalSet>,
     forbidden_y: Option<&crate::coord::IntervalSet>,
 ) -> String {
-    let mut out = String::from("##maf version=1 scoring=horizon_mdl\n");
+    let mut out = String::from(MAF_HEADER);
     if aln.aligned_runs.is_empty() {
         return out;
     }

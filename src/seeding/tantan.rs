@@ -220,6 +220,16 @@ pub fn tantan_mask(seq: &[u8], cfg: &TantanConfig) -> Vec<bool> {
         .collect()
 }
 
+/// Softmask tandem-repeat positions in `seq` (lowercasing masked ASCII bases in place).
+pub fn tantan_softmask_in_place(seq: &mut [u8], cfg: &TantanConfig) {
+    let mask = tantan_mask(seq, cfg);
+    for (b, masked) in seq.iter_mut().zip(mask) {
+        if masked {
+            b.make_ascii_lowercase();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

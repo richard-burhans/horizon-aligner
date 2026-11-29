@@ -1,5 +1,15 @@
 //! Streaming MAF v1 stanza parser and two-row MAF block utilities.
 
+/// Canonical Horizon MAF v1 header line (`##maf version=1 scoring=horizon_mdl\n`).
+pub const MAF_HEADER: &str = "##maf version=1 scoring=horizon_mdl\n";
+
+/// Strip the leading Horizon [`MAF_HEADER`] line from a MAF snippet when present.
+#[inline]
+#[must_use]
+pub fn strip_maf_header(maf: &str) -> &str {
+    maf.strip_prefix(MAF_HEADER).unwrap_or(maf)
+}
+
 /// A parsed `s`-line row from a MAF v1 alignment block.
 #[derive(Debug, Clone)]
 pub struct MafRow {

@@ -306,13 +306,10 @@ pub(crate) fn align_species_pair_sliced(
         })
         .collect::<Result<Vec<_>>>()?;
 
-    let mut maf_buf = String::from("##maf version=1 scoring=horizon_mdl\n");
+    let mut maf_buf = String::from(horizon_aligner::MAF_HEADER);
     for maf in results {
         if !maf.is_empty() {
-            let body = maf
-                .strip_prefix("##maf version=1 scoring=horizon_mdl\n")
-                .unwrap_or(&maf);
-            maf_buf.push_str(body);
+            maf_buf.push_str(horizon_aligner::strip_maf_header(&maf));
         }
     }
     Ok((maf_buf, n_jobs))

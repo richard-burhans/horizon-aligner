@@ -5,12 +5,13 @@ mod graph;
 use anyhow::{Context, Result, bail};
 use graph::load_gfa_dag;
 use horizon_aligner::{
-    AlignConfig, ContigIndex, DagSeedIndex, TantanConfig, adaptive_top_k_for_fragmentation,
-    align_contig_pair_runs, align_seq_to_dag_seeded_indexed, estimate_dag_hmm_params,
-    format_gfa_blocks_runs, format_gfa_paralog_tags, format_gfa_summary_runs, init_rayon_threads,
-    net_one_to_one_runs_scored, parse_threads_arg, prepare_contig_index_owned,
-    prune_resolved_dup_clusters, read_fasta_contigs, resolve_alignment_duplications_mdl,
-    select_top_k_pairs, shared_seed_count, tantan_mask, train_asymmetric_pair_params,
+    AlignConfig, ContigIndex, DagSeedIndex, MAF_HEADER, TantanConfig,
+    adaptive_top_k_for_fragmentation, align_contig_pair_runs, align_seq_to_dag_seeded_indexed,
+    estimate_dag_hmm_params, format_gfa_blocks_runs, format_gfa_paralog_tags,
+    format_gfa_summary_runs, init_rayon_threads, net_one_to_one_runs_scored, parse_threads_arg,
+    prepare_contig_index_owned, prune_resolved_dup_clusters, read_fasta_contigs,
+    resolve_alignment_duplications_mdl, select_top_k_pairs, shared_seed_count, strip_maf_header,
+    tantan_softmask_in_place, train_asymmetric_pair_params,
 };
 use rayon::prelude::*;
 use std::fmt::Write as _;
@@ -372,12 +373,7 @@ fn run_graph_mode(cli: &CliArgs, graph_p: &std::path::Path) -> Result<()> {
 
 fn apply_optional_tantan(mut seq: Vec<u8>, enable: bool) -> Vec<u8> {
     if enable {
-        let mask = tantan_mask(&seq, &TantanConfig::default());
-        for (b, masked) in seq.iter_mut().zip(mask) {
-            if masked {
-                b.make_ascii_lowercase();
-            }
-        }
+        tantan_softmask_in_place(&mut seq, &TantanConfig::default());
     }
     seq
 }
@@ -438,7 +434,7 @@ fn run_pairwise_wga(cli: &CliArgs) -> Result<()> {
         .transpose()
         .context("creating MAF output")?;
     if let Some(w) = maf_writer.as_mut() {
-        w.write_all(b"##maf version=1 scoring=horizon_mdl\n")?;
+        w.write_all(MAF_HEADER.as_bytes())?;
     }
     let mut gfa_writer = cli
         .gfa_out
@@ -661,10 +657,7 @@ fn run_pairwise_wga(cli: &CliArgs) -> Result<()> {
                 fx,
                 fy,
             );
-            let body = text
-                .strip_prefix("##maf version=1 scoring=horizon_mdl\n")
-                .unwrap_or(&text);
-            w.write_all(body.as_bytes())?;
+            w.write_all(strip_maf_header(&text).as_bytes())?;
         }
         if let Some(w) = gfa_writer.as_mut() {
             let text = format_gfa_blocks_runs(nx, ny, &aln);

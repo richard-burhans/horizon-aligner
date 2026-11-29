@@ -521,7 +521,7 @@ pub use eisenstein::{
     select_auto_hinges_eisenstein,
 };
 pub(crate) use hsp::*;
-pub use tantan::{TantanConfig, tantan_mask, tantan_posterior_probs};
+pub use tantan::{TantanConfig, tantan_mask, tantan_posterior_probs, tantan_softmask_in_place};
 pub(crate) use translated::*;
 
 pub use crate::dna::{complement_base, revcomp, revcomp_preserve_case};

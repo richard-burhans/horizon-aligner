@@ -403,67 +403,24 @@ pub fn reconstruct_ancestral_contigs_transducer(
     )
 }
 
-#[allow(clippy::too_many_lines)]
-pub(super) fn reconstruct_ancestral_contigs_transducer_inner(
+/// Unified block-to-draft reconstruction driver shared by both Fitch parsimony and HKY85+CTMC ML.
+#[allow(clippy::too_many_arguments)]
+fn reconstruct_ancestral_driver<F>(
     anc_name: &str,
     left_name: &str,
     right_name: &str,
     outgroups: &[String],
     subproblem_blocks: &[TbaBlock],
-    branches: AncestralBranchLengths,
     union_children: Option<ChildContigPair<'_>>,
-) -> AncestralNodeResult {
+    mut stats: AncestralNodeStats,
+    skip_unpolarized_single_child: bool,
+    mut call_column: F,
+) -> AncestralNodeResult
+where
+    F: FnMut(Option<u8>, Option<u8>, &[&TbaRow], usize) -> Option<u8>,
+{
     let og_set: HashSet<&str> = outgroups.iter().map(String::as_str).collect();
-    let mut stats = AncestralNodeStats {
-        name: anc_name.to_owned(),
-        left_child: left_name.to_owned(),
-        right_child: right_name.to_owned(),
-        outgroups: outgroups.to_vec(),
-        left_t: Some(branches.left_t),
-        right_t: Some(branches.right_t),
-        outgroup_t: Some(branches.outgroup_t),
-        ..AncestralNodeStats::default()
-    };
-
-    // Estimate empirical base composition across subproblem blocks for HKY85 kernel.
-    let mut base_cnt = [1.0_f64; 4];
-    for blk in subproblem_blocks {
-        for r in &blk.rows {
-            for &b in &r.seq {
-                if let Some(idx) = crate::bocpd::base_to_idx(b) {
-                    base_cnt[idx] += 1.0;
-                }
-            }
-        }
-    }
-    let kernel = crate::mdl::MarkovKernel::new(base_cnt, 2.0);
-    let p_l = kernel.transition_matrix(branches.left_t);
-    let p_r = kernel.transition_matrix(branches.right_t);
-    let p_o = kernel.transition_matrix(branches.outgroup_t);
-    let use_clade_peeling = outgroups.len() >= 2 && branches.outgroup_tip_t > 1e-6;
-    let p_o_stem = kernel.transition_matrix(branches.outgroup_stem_t.max(1e-5));
-    let p_o_tip = kernel.transition_matrix(branches.outgroup_tip_t.max(1e-5));
-
-    let (surv_l, ins_l) = tkf91_probs(branches.left_t, branches.ins_rate, branches.del_rate);
-    let (surv_r, ins_r) = tkf91_probs(branches.right_t, branches.ins_rate, branches.del_rate);
-    let (surv_o, ins_o) = tkf91_probs(branches.outgroup_t, branches.ins_rate, branches.del_rate);
-    let (surv_o_stem, ins_o_stem) = tkf91_probs(
-        branches.outgroup_stem_t.max(1e-5),
-        branches.ins_rate,
-        branches.del_rate,
-    );
-    let (surv_o_tip, ins_o_tip) = tkf91_probs(
-        branches.outgroup_tip_t.max(1e-5),
-        branches.ins_rate,
-        branches.del_rate,
-    );
-    // Use an unbiased 0.5/0.5 column presence prior so unpolarized 1-child insertions at the root
-    // are not forced to ancestral presence by the geometric length parameter λ/μ.
-    let prior_pres = 0.5_f64;
-    let prior_abs = 0.5_f64;
-
     let mut drafts: Vec<DraftAncSegment> = Vec::new();
-    let mut og_col_bases = Vec::new();
 
     for blk in subproblem_blocks {
         let left_row = blk.rows.iter().find(|r| r.species == left_name);
@@ -476,6 +433,16 @@ pub(super) fn reconstruct_ancestral_contigs_transducer_inner(
         if left_row.is_none() && right_row.is_none() {
             continue;
         }
+        if skip_unpolarized_single_child
+            && (left_row.is_none() || right_row.is_none())
+            && og_rows.is_empty()
+        {
+            if let Some(r) = left_row.or(right_row) {
+                stats.lineage_insertion_excluded_bp += r.size;
+            }
+            continue;
+        }
+
         let n_cols = blk.n_cols();
         let mut anc_ungapped = Vec::with_capacity(n_cols);
         let mut left_anc_aln = Vec::with_capacity(n_cols);
@@ -490,86 +457,10 @@ pub(super) fn reconstruct_ancestral_contigs_transducer_inner(
             let rb = right_row
                 .and_then(|r| r.seq.get(c).copied())
                 .filter(|&b| b != b'-');
-            // Skip columns absent in both ingroup children (cannot anchor an ancestral base).
             if lb.is_none() && rb.is_none() {
                 continue;
             }
-            og_col_bases.clear();
-            let mut og_pres_cnt = 0usize;
-            for r in &og_rows {
-                if let Some(&ob) = r.seq.get(c)
-                    && ob != b'-'
-                {
-                    og_pres_cnt += 1;
-                    og_col_bases.push(ob);
-                }
-            }
-            // Count ALL outgroups missing from the block or gapped at column c as absent.
-            let og_abs_cnt = outgroups.len().saturating_sub(og_pres_cnt);
-
-            // 2-state CTMC indel-polarity posterior for ancestral site presence.
-            let mut ll_pres = prior_pres.ln();
-            let mut ll_abs = prior_abs.ln();
-            ll_pres += if lb.is_some() {
-                surv_l.ln()
-            } else {
-                (1.0 - surv_l).max(1e-12).ln()
-            };
-            ll_abs += if lb.is_some() {
-                ins_l.ln()
-            } else {
-                (1.0 - ins_l).max(1e-12).ln()
-            };
-            ll_pres += if rb.is_some() {
-                surv_r.ln()
-            } else {
-                (1.0 - surv_r).max(1e-12).ln()
-            };
-            ll_abs += if rb.is_some() {
-                ins_r.ln()
-            } else {
-                (1.0 - ins_r).max(1e-12).ln()
-            };
-            if !outgroups.is_empty() {
-                if use_clade_peeling {
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-                    let np = og_pres_cnt as i32;
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-                    let na = og_abs_cnt as i32;
-                    let tip_given_1 = surv_o_tip.powi(np) * (1.0 - surv_o_tip).max(1e-12).powi(na);
-                    let tip_given_0 = ins_o_tip.powi(np) * (1.0 - ins_o_tip).max(1e-12).powi(na);
-                    let p_og_given_pres =
-                        surv_o_stem * tip_given_1 + (1.0 - surv_o_stem).max(1e-12) * tip_given_0;
-                    let p_og_given_abs =
-                        ins_o_stem * tip_given_1 + (1.0 - ins_o_stem).max(1e-12) * tip_given_0;
-                    ll_pres += p_og_given_pres.max(1e-300).ln();
-                    ll_abs += p_og_given_abs.max(1e-300).ln();
-                } else {
-                    #[allow(clippy::cast_precision_loss)]
-                    let pres_f = og_pres_cnt as f64;
-                    #[allow(clippy::cast_precision_loss)]
-                    let abs_f = og_abs_cnt as f64;
-                    ll_pres += pres_f * surv_o.ln() + abs_f * (1.0 - surv_o).max(1e-12).ln();
-                    ll_abs += pres_f * ins_o.ln() + abs_f * (1.0 - ins_o).max(1e-12).ln();
-                }
-            }
-
-            // Require strict likelihood dominance (epsilon 1e-9) so unpolarized equal-branch
-            // 1-child insertions at the root are not fabricated as ancestral bases.
-            let anc_present = (lb.is_some() && rb.is_some()) || ll_pres > ll_abs + 1e-9;
-            if anc_present {
-                let anc_b = felsenstein_ml_base(
-                    lb,
-                    rb,
-                    &og_col_bases,
-                    kernel.pi,
-                    &p_l,
-                    &p_r,
-                    &p_o,
-                    &p_o_stem,
-                    &p_o_tip,
-                    use_clade_peeling,
-                );
+            if let Some(anc_b) = call_column(lb, rb, &og_rows, c) {
                 anc_ungapped.push(anc_b);
                 if lb.is_some() && rb.is_some() {
                     stats.shared_both_children_bp += 1;
@@ -636,6 +527,156 @@ pub(super) fn reconstruct_ancestral_contigs_transducer_inner(
     finalize_draft_ancestral_segments(anc_name, left_name, right_name, drafts, stats)
 }
 
+#[allow(clippy::too_many_lines)]
+pub(super) fn reconstruct_ancestral_contigs_transducer_inner(
+    anc_name: &str,
+    left_name: &str,
+    right_name: &str,
+    outgroups: &[String],
+    subproblem_blocks: &[TbaBlock],
+    branches: AncestralBranchLengths,
+    union_children: Option<ChildContigPair<'_>>,
+) -> AncestralNodeResult {
+    let stats = AncestralNodeStats {
+        name: anc_name.to_owned(),
+        left_child: left_name.to_owned(),
+        right_child: right_name.to_owned(),
+        outgroups: outgroups.to_vec(),
+        left_t: Some(branches.left_t),
+        right_t: Some(branches.right_t),
+        outgroup_t: Some(branches.outgroup_t),
+        ..AncestralNodeStats::default()
+    };
+
+    // Estimate empirical base composition across subproblem blocks for HKY85 kernel.
+    let mut base_cnt = [1.0_f64; 4];
+    for blk in subproblem_blocks {
+        for r in &blk.rows {
+            for &b in &r.seq {
+                if let Some(idx) = crate::bocpd::base_to_idx(b) {
+                    base_cnt[idx] += 1.0;
+                }
+            }
+        }
+    }
+    let kernel = crate::mdl::MarkovKernel::new(base_cnt, 2.0);
+    let p_l = kernel.transition_matrix(branches.left_t);
+    let p_r = kernel.transition_matrix(branches.right_t);
+    let p_o = kernel.transition_matrix(branches.outgroup_t);
+    let use_clade_peeling = outgroups.len() >= 2 && branches.outgroup_tip_t > 1e-6;
+    let p_o_stem = kernel.transition_matrix(branches.outgroup_stem_t.max(1e-5));
+    let p_o_tip = kernel.transition_matrix(branches.outgroup_tip_t.max(1e-5));
+
+    let (surv_l, ins_l) = tkf91_probs(branches.left_t, branches.ins_rate, branches.del_rate);
+    let (surv_r, ins_r) = tkf91_probs(branches.right_t, branches.ins_rate, branches.del_rate);
+    let (surv_o, ins_o) = tkf91_probs(branches.outgroup_t, branches.ins_rate, branches.del_rate);
+    let (surv_o_stem, ins_o_stem) = tkf91_probs(
+        branches.outgroup_stem_t.max(1e-5),
+        branches.ins_rate,
+        branches.del_rate,
+    );
+    let (surv_o_tip, ins_o_tip) = tkf91_probs(
+        branches.outgroup_tip_t.max(1e-5),
+        branches.ins_rate,
+        branches.del_rate,
+    );
+    // Use an unbiased 0.5/0.5 column presence prior so unpolarized 1-child insertions at the root
+    // are not forced to ancestral presence by the geometric length parameter λ/μ.
+    let prior_pres = 0.5_f64;
+    let prior_abs = 0.5_f64;
+    let mut og_col_bases = Vec::new();
+
+    reconstruct_ancestral_driver(
+        anc_name,
+        left_name,
+        right_name,
+        outgroups,
+        subproblem_blocks,
+        union_children,
+        stats,
+        false,
+        |lb, rb, og_rows, c| {
+            og_col_bases.clear();
+            let mut og_pres_cnt = 0usize;
+            for r in og_rows {
+                if let Some(&ob) = r.seq.get(c)
+                    && ob != b'-'
+                {
+                    og_pres_cnt += 1;
+                    og_col_bases.push(ob);
+                }
+            }
+            // Count ALL outgroups missing from the block or gapped at column c as absent.
+            let og_abs_cnt = outgroups.len().saturating_sub(og_pres_cnt);
+
+            // 2-state CTMC indel-polarity posterior for ancestral site presence.
+            let mut ll_pres = prior_pres.ln();
+            let mut ll_abs = prior_abs.ln();
+            ll_pres += if lb.is_some() {
+                surv_l.ln()
+            } else {
+                (1.0 - surv_l).max(1e-12).ln()
+            };
+            ll_abs += if lb.is_some() {
+                ins_l.ln()
+            } else {
+                (1.0 - ins_l).max(1e-12).ln()
+            };
+            ll_pres += if rb.is_some() {
+                surv_r.ln()
+            } else {
+                (1.0 - surv_r).max(1e-12).ln()
+            };
+            ll_abs += if rb.is_some() {
+                ins_r.ln()
+            } else {
+                (1.0 - ins_r).max(1e-12).ln()
+            };
+            if !outgroups.is_empty() {
+                if use_clade_peeling {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                    let np = og_pres_cnt as i32;
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                    let na = og_abs_cnt as i32;
+                    let tip_given_1 = surv_o_tip.powi(np) * (1.0 - surv_o_tip).max(1e-12).powi(na);
+                    let tip_given_0 = ins_o_tip.powi(np) * (1.0 - ins_o_tip).max(1e-12).powi(na);
+                    let p_og_given_pres =
+                        surv_o_stem * tip_given_1 + (1.0 - surv_o_stem).max(1e-12) * tip_given_0;
+                    let p_og_given_abs =
+                        ins_o_stem * tip_given_1 + (1.0 - ins_o_stem).max(1e-12) * tip_given_0;
+                    ll_pres += p_og_given_pres.max(1e-300).ln();
+                    ll_abs += p_og_given_abs.max(1e-300).ln();
+                } else {
+                    #[allow(clippy::cast_precision_loss)]
+                    let pres_f = og_pres_cnt as f64;
+                    #[allow(clippy::cast_precision_loss)]
+                    let abs_f = og_abs_cnt as f64;
+                    ll_pres += pres_f * surv_o.ln() + abs_f * (1.0 - surv_o).max(1e-12).ln();
+                    ll_abs += pres_f * ins_o.ln() + abs_f * (1.0 - ins_o).max(1e-12).ln();
+                }
+            }
+
+            // Require strict likelihood dominance (epsilon 1e-9) so unpolarized equal-branch
+            // 1-child insertions at the root are not fabricated as ancestral bases.
+            let anc_present = (lb.is_some() && rb.is_some()) || ll_pres > ll_abs + 1e-9;
+            anc_present.then(|| {
+                felsenstein_ml_base(
+                    lb,
+                    rb,
+                    &og_col_bases,
+                    kernel.pi,
+                    &p_l,
+                    &p_r,
+                    &p_o,
+                    &p_o_stem,
+                    &p_o_tip,
+                    use_clade_peeling,
+                )
+            })
+        },
+    )
+}
+
 /// Reconstruct an outgroup-polarized ancestral genome (`anc_name`) and exact parent->child
 /// pairwise alignments from a 2–4 genome subproblem TBA blockset.
 ///
@@ -663,7 +704,6 @@ pub fn reconstruct_ancestral_contigs(
     )
 }
 
-#[allow(clippy::too_many_lines)]
 pub(super) fn reconstruct_ancestral_contigs_inner(
     anc_name: &str,
     left_name: &str,
@@ -672,8 +712,7 @@ pub(super) fn reconstruct_ancestral_contigs_inner(
     subproblem_blocks: &[TbaBlock],
     union_children: Option<ChildContigPair<'_>>,
 ) -> AncestralNodeResult {
-    let og_set: HashSet<&str> = outgroups.iter().map(String::as_str).collect();
-    let mut stats = AncestralNodeStats {
+    let stats = AncestralNodeStats {
         name: anc_name.to_owned(),
         left_child: left_name.to_owned(),
         right_child: right_name.to_owned(),
@@ -681,43 +720,19 @@ pub(super) fn reconstruct_ancestral_contigs_inner(
         ..AncestralNodeStats::default()
     };
 
-    let mut drafts: Vec<DraftAncSegment> = Vec::new();
-    for blk in subproblem_blocks {
-        let left_row = blk.rows.iter().find(|r| r.species == left_name);
-        let right_row = blk.rows.iter().find(|r| r.species == right_name);
-        let og_rows: Vec<&TbaRow> = blk
-            .rows
-            .iter()
-            .filter(|r| og_set.contains(r.species.as_str()))
-            .collect();
-
-        if left_row.is_none() && right_row.is_none() {
-            continue;
-        }
-        if (left_row.is_none() || right_row.is_none()) && og_rows.is_empty() {
-            if let Some(r) = left_row.or(right_row) {
-                stats.lineage_insertion_excluded_bp += r.size;
-            }
-            continue;
-        }
-
-        let n_cols = blk.n_cols();
-        let mut anc_ungapped = Vec::with_capacity(n_cols);
-        let mut left_anc_aln = Vec::with_capacity(n_cols);
-        let mut left_child_aln = Vec::with_capacity(n_cols);
-        let mut right_anc_aln = Vec::with_capacity(n_cols);
-        let mut right_child_aln = Vec::with_capacity(n_cols);
-
-        for c in 0..n_cols {
-            let lb = left_row
-                .and_then(|r| r.seq.get(c).copied())
-                .filter(|&b| b != b'-');
-            let rb = right_row
-                .and_then(|r| r.seq.get(c).copied())
-                .filter(|&b| b != b'-');
+    reconstruct_ancestral_driver(
+        anc_name,
+        left_name,
+        right_name,
+        outgroups,
+        subproblem_blocks,
+        union_children,
+        stats,
+        true,
+        |lb, rb, og_rows, c| {
             let mut og_mask = 0u8;
             let mut og_has_base = false;
-            for r in &og_rows {
+            for r in og_rows {
                 if let Some(&ob) = r.seq.get(c)
                     && ob != b'-'
                 {
@@ -725,7 +740,6 @@ pub(super) fn reconstruct_ancestral_contigs_inner(
                     og_mask |= fitch_mask(ob);
                 }
             }
-
             match (lb, rb) {
                 (Some(l), Some(r)) => {
                     let lm = fitch_mask(l);
@@ -737,86 +751,17 @@ pub(super) fn reconstruct_ancestral_contigs_inner(
                     } else {
                         lm | rm
                     };
-                    let anc_b = pick_base_from_mask(mask, l);
-                    anc_ungapped.push(anc_b);
-                    stats.shared_both_children_bp += 1;
-                    left_anc_aln.push(anc_b);
-                    left_child_aln.push(l.to_ascii_uppercase());
-                    right_anc_aln.push(anc_b);
-                    right_child_aln.push(r.to_ascii_uppercase());
+                    Some(pick_base_from_mask(mask, l))
                 }
-                (Some(l), None) => {
-                    if og_has_base {
-                        let lm = fitch_mask(l);
-                        let mask = if lm & og_mask != 0 { lm & og_mask } else { lm };
-                        let anc_b = pick_base_from_mask(mask, l);
-                        anc_ungapped.push(anc_b);
-                        stats.outgroup_polarized_deletion_bp += 1;
-                        left_anc_aln.push(anc_b);
-                        left_child_aln.push(l.to_ascii_uppercase());
-                        if right_row.is_some() {
-                            right_anc_aln.push(anc_b);
-                            right_child_aln.push(b'-');
-                        }
-                    } else {
-                        stats.lineage_insertion_excluded_bp += 1;
-                        left_anc_aln.push(b'-');
-                        left_child_aln.push(l.to_ascii_uppercase());
-                    }
+                (Some(b), None) | (None, Some(b)) if og_has_base => {
+                    let bm = fitch_mask(b);
+                    let mask = if bm & og_mask != 0 { bm & og_mask } else { bm };
+                    Some(pick_base_from_mask(mask, b))
                 }
-                (None, Some(r)) => {
-                    if og_has_base {
-                        let rm = fitch_mask(r);
-                        let mask = if rm & og_mask != 0 { rm & og_mask } else { rm };
-                        let anc_b = pick_base_from_mask(mask, r);
-                        anc_ungapped.push(anc_b);
-                        stats.outgroup_polarized_deletion_bp += 1;
-                        right_anc_aln.push(anc_b);
-                        right_child_aln.push(r.to_ascii_uppercase());
-                        if left_row.is_some() {
-                            left_anc_aln.push(anc_b);
-                            left_child_aln.push(b'-');
-                        }
-                    } else {
-                        stats.lineage_insertion_excluded_bp += 1;
-                        right_anc_aln.push(b'-');
-                        right_child_aln.push(r.to_ascii_uppercase());
-                    }
-                }
-                (None, None) => {}
+                _ => None,
             }
-        }
-
-        if anc_ungapped.is_empty() {
-            continue;
-        }
-        let (anchor_is_right, anchor_contig, anchor_fwd_start) = if let Some(lr) = left_row {
-            (false, lr.contig.clone(), lr.fwd_interval().0)
-        } else if let Some(rr) = right_row {
-            (true, rr.contig.clone(), rr.fwd_interval().0)
-        } else {
-            continue;
-        };
-
-        drafts.push(DraftAncSegment {
-            anchor_is_right,
-            anchor_contig,
-            anchor_fwd_start,
-            anc_ungapped,
-            left_meta: left_row.map(|r| (r.contig.clone(), r.start, r.strand, r.src_size)),
-            left_anc_aln,
-            left_child_aln,
-            right_meta: right_row.map(|r| (r.contig.clone(), r.start, r.strand, r.src_size)),
-            right_anc_aln,
-            right_child_aln,
-        });
-    }
-
-    if let Some((left_ctgs, right_ctgs)) = union_children {
-        append_child_union_drafts(&mut drafts, left_ctgs, right_ctgs, MIN_UNION_CARRY_BP);
-    }
-
-    finalize_draft_ancestral_segments(anc_name, left_name, right_name, drafts, stats)
+        },
+    )
 }
 
 fn finalize_draft_ancestral_segments(
