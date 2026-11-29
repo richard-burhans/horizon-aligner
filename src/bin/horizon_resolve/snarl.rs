@@ -1,7 +1,6 @@
 use anyhow::Result;
 use horizon_aligner::gfa::{
-    GfaRecordRef, parse_cigar_overlap_bp, parse_path_steps, parse_walk_steps,
-    stream_gfa_record_refs,
+    GfaRecordRef, iter_path_steps, iter_walk_steps, parse_cigar_overlap_bp, stream_gfa_record_refs,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -474,17 +473,20 @@ fn maybe_compact_gray_edges(gray_edges: &mut Vec<(u32, u32)>, dedup_threshold: &
     }
 }
 
-fn record_walk_steps(
-    steps: &[(&str, bool)],
+fn record_walk_steps<'a, I>(
+    steps: I,
     graph: &mut PackedGraph,
     seg_visits: &mut Vec<u32>,
     visit_stamp: &mut Vec<u32>,
     stamp: u32,
     gray_edges: &mut Vec<(u32, u32)>,
     dedup_threshold: &mut usize,
-) -> Result<()> {
+) -> Result<()>
+where
+    I: IntoIterator<Item = (&'a str, bool)>,
+{
     let mut prev: Option<(u32, bool)> = None;
-    for &(seg, fwd) in steps {
+    for (seg, fwd) in steps {
         let id = graph.intern(seg, 0)?;
         let idx = id as usize;
         if idx >= seg_visits.len() {
@@ -566,9 +568,8 @@ pub(crate) fn pass1_index(
             }
             GfaRecordRef::Path(p) => {
                 cur_stamp += 1;
-                let steps = parse_path_steps(p.segment_names);
                 record_walk_steps(
-                    &steps,
+                    iter_path_steps(p.segment_names),
                     &mut graph,
                     &mut seg_visits,
                     &mut visit_stamp,
@@ -579,9 +580,8 @@ pub(crate) fn pass1_index(
             }
             GfaRecordRef::Walk(w) => {
                 cur_stamp += 1;
-                let steps = parse_walk_steps(w.walk);
                 record_walk_steps(
-                    &steps,
+                    iter_walk_steps(w.walk),
                     &mut graph,
                     &mut seg_visits,
                     &mut visit_stamp,

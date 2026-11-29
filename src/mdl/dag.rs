@@ -115,6 +115,18 @@ pub struct GraphAlignment {
     pub score_bits: f64,
 }
 
+impl GraphAlignment {
+    #[inline]
+    fn abstained(query_len: usize) -> Self {
+        Self {
+            path_nodes: Vec::new(),
+            kept_pairs: Vec::new(),
+            bubbles: usize::from(query_len >= 6),
+            score_bits: 0.0,
+        }
+    }
+}
+
 /// `(node_pos_opt, query_pos_opt, sub_bits, post_prob)` column record for DAG traceback.
 type DagCol = (Option<(usize, usize)>, Option<usize>, f64, f64);
 
@@ -134,12 +146,7 @@ pub fn align_seq_to_dag_mdl(
 ) -> GraphAlignment {
     let m = seq_y.len();
     if nodes.is_empty() || m == 0 {
-        return GraphAlignment {
-            path_nodes: Vec::new(),
-            kept_pairs: Vec::new(),
-            bubbles: usize::from(m >= 6),
-            score_bits: 0.0,
-        };
+        return GraphAlignment::abstained(m);
     }
 
     let num_nodes = nodes.len();
@@ -148,12 +155,7 @@ pub fn align_seq_to_dag_mdl(
     for (u, node) in nodes.iter().enumerate() {
         for &p in &node.preds {
             if p >= u {
-                return GraphAlignment {
-                    path_nodes: Vec::new(),
-                    kept_pairs: Vec::new(),
-                    bubbles: usize::from(m >= 6),
-                    score_bits: 0.0,
-                };
+                return GraphAlignment::abstained(m);
             }
             if !unique_preds[u].contains(&p) {
                 unique_preds[u].push(p);
@@ -208,28 +210,13 @@ pub fn align_seq_to_dag_mdl(
             rem_max[u],
             m,
         ) else {
-            return GraphAlignment {
-                path_nodes: Vec::new(),
-                kept_pairs: Vec::new(),
-                bubbles: usize::from(m >= 6),
-                score_bits: 0.0,
-            };
+            return GraphAlignment::abstained(m);
         };
         let Some(next_total) = total_cells.checked_add(cells) else {
-            return GraphAlignment {
-                path_nodes: Vec::new(),
-                kept_pairs: Vec::new(),
-                bubbles: usize::from(m >= 6),
-                score_bits: 0.0,
-            };
+            return GraphAlignment::abstained(m);
         };
         if next_total > MAX_DAG_DP_CELLS {
-            return GraphAlignment {
-                path_nodes: Vec::new(),
-                kept_pairs: Vec::new(),
-                bubbles: usize::from(m >= 6),
-                score_bits: 0.0,
-            };
+            return GraphAlignment::abstained(m);
         }
         total_cells = next_total;
         node_plans.push((bounds.into(), cells));
@@ -272,12 +259,7 @@ pub fn align_seq_to_dag_mdl(
             DagBandGrid::new(std::sync::Arc::clone(&bounds), cells, NEG_INF),
             DagBandGrid::new(bounds, cells, 0.0),
         ) else {
-            return GraphAlignment {
-                path_nodes: Vec::new(),
-                kept_pairs: Vec::new(),
-                bubbles: usize::from(m >= 6),
-                score_bits: 0.0,
-            };
+            return GraphAlignment::abstained(m);
         };
         fm.push(g_fm);
         fix.push(g_fix);

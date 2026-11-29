@@ -290,8 +290,7 @@ fn run_locus_inner(cli: &LocusCli) -> Result<()> {
         cli.repair_frameshifts,
     )?;
     let ref_name = &indexed[ref_idx].0;
-    #[allow(clippy::cast_precision_loss)]
-    let hwm_mb = horizon_aligner::read_vm_hwm_kb().map_or(0.0, |kb| kb as f64 / 1024.0);
+    let hwm_mb = horizon_aligner::read_vm_hwm_mb();
     eprintln!(
         "[horizon_locus] seqs={} pairs={} focal={} maf_blocks={} multi_blocks={} elapsed={:.2}s peak_rss_mb={:.1}",
         indexed.len(),

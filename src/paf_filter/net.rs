@@ -2,7 +2,71 @@
 
 use super::{NetScoreMode, ScoreResult};
 use crate::paf::PafRecord;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+
+/// Disjoint coalesced interval union backed by a `BTreeMap<start, end>`, answering exact
+/// coverage queries (`max_occ == 1`) in `O(log I + k)` with zero scratch sorting.
+#[derive(Default)]
+struct CoalescedIntervals {
+    spans: BTreeMap<usize, usize>,
+}
+
+impl CoalescedIntervals {
+    fn covered_bp_at_least(&self, s: usize, e: usize, threshold: usize) -> bool {
+        if threshold == 0 {
+            return true;
+        }
+        if e <= s || (e - s) < threshold {
+            return false;
+        }
+        let mut total = 0usize;
+        if let Some((&_ps, &pe)) = self.spans.range(..=s).next_back()
+            && pe > s
+        {
+            let ov = pe.min(e) - s;
+            total += ov;
+            if total >= threshold {
+                return true;
+            }
+        }
+        for (&ns, &ne) in self.spans.range((s + 1)..e) {
+            let ov = ne.min(e) - ns;
+            total += ov;
+            if total >= threshold {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn insert(&mut self, mut s: usize, mut e: usize) {
+        if e <= s {
+            return;
+        }
+        if let Some((&ps, &pe)) = self.spans.range(..=s).next_back()
+            && pe >= s
+        {
+            if pe >= e {
+                return;
+            }
+            s = ps;
+        }
+        let to_remove: Vec<usize> = self
+            .spans
+            .range(s..=e)
+            .map(|(&ns, &ne)| {
+                if ne > e {
+                    e = ne;
+                }
+                ns
+            })
+            .collect();
+        for k in to_remove {
+            self.spans.remove(&k);
+        }
+        self.spans.insert(s, e);
+    }
+}
 
 #[derive(Default)]
 struct BinnedIntervals {
@@ -11,7 +75,6 @@ struct BinnedIntervals {
     large_ivs: Vec<usize>,
     seen_stamp: Vec<u32>,
     cur_stamp: u32,
-    scratch_spans: Vec<(usize, usize)>,
 }
 
 impl BinnedIntervals {
@@ -82,80 +145,6 @@ impl BinnedIntervals {
         count
     }
 
-    /// Return `true` if the union of already-inserted intervals covers at least `threshold` bases
-    /// of `[s, e)`. Short-circuits on any single interval covering `>= threshold` with zero alloc.
-    fn covered_bp_at_least(&mut self, s: usize, e: usize, threshold: usize) -> bool {
-        if threshold == 0 {
-            return true;
-        }
-        if e <= s || (e - s) < threshold {
-            return false;
-        }
-        let b0 = s >> Self::BIN_SHIFT;
-        let b1 = (e - 1) >> Self::BIN_SHIFT;
-        let stamp = self.next_stamp();
-        self.scratch_spans.clear();
-
-        let mut push_id = |id: usize| -> bool {
-            if self.seen_stamp[id] == stamp {
-                return false;
-            }
-            self.seen_stamp[id] = stamp;
-            let (os, oe) = self.ivs[id];
-            let ov = os.max(s);
-            let oe_min = oe.min(e);
-            if oe_min > ov {
-                if oe_min - ov >= threshold {
-                    return true;
-                }
-                self.scratch_spans.push((ov, oe_min));
-            }
-            false
-        };
-
-        for &id in &self.large_ivs {
-            if push_id(id) {
-                return true;
-            }
-        }
-        if b1.saturating_sub(b0) >= Self::MAX_BINS_PER_IV {
-            for id in 0..self.ivs.len() {
-                if push_id(id) {
-                    return true;
-                }
-            }
-        } else {
-            for bin in b0..=b1 {
-                if let Some(ids) = self.bins.get(&bin) {
-                    for &id in ids {
-                        if push_id(id) {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        if self.scratch_spans.is_empty() {
-            return false;
-        }
-        self.scratch_spans.sort_unstable();
-        let mut total = 0usize;
-        let (mut cur_s, mut cur_e) = self.scratch_spans[0];
-        for &(ns, ne) in self.scratch_spans.iter().skip(1) {
-            if ns <= cur_e {
-                cur_e = cur_e.max(ne);
-            } else {
-                total += cur_e - cur_s;
-                if total >= threshold {
-                    return true;
-                }
-                cur_s = ns;
-                cur_e = ne;
-            }
-        }
-        total + (cur_e - cur_s) >= threshold
-    }
-
     fn insert(&mut self, s: usize, e: usize) {
         if e <= s {
             return;
@@ -220,15 +209,38 @@ fn net_rank_score(rec: &PafRecord, res: &ScoreResult, mode: NetScoreMode) -> f64
 }
 
 fn single_axis_pass(
-    scored: &[(PafRecord, ScoreResult)],
+    scored: &[(f64, PafRecord, ScoreResult)],
     max_occ: usize,
     on_query: bool,
 ) -> Vec<bool> {
-    let mut occ: HashMap<&str, BinnedIntervals> = HashMap::new();
     let mut keep = vec![false; scored.len()];
-    for (idx, (rec, _)) in scored.iter().enumerate() {
-        // Reject degenerate zero-length alignments on either axis before mutating axis state so
-        // an invalid half-empty record cannot shadow valid alignments on the opposite axis.
+    if max_occ == 1 {
+        let mut occ: HashMap<&str, CoalescedIntervals> = HashMap::new();
+        for (idx, (_, rec, _)) in scored.iter().enumerate() {
+            // Reject degenerate zero-length alignments on either axis before mutating axis state so
+            // an invalid half-empty record cannot shadow valid alignments on the opposite axis.
+            if rec.qend <= rec.qstart || rec.tend <= rec.tstart {
+                continue;
+            }
+            let (name, start, end) = if on_query {
+                (rec.qname.as_str(), rec.qstart, rec.qend)
+            } else {
+                (rec.tname.as_str(), rec.tstart, rec.tend)
+            };
+            let threshold = (end - start).div_ceil(2);
+            let shadowed = occ
+                .get(name)
+                .is_some_and(|c| c.covered_bp_at_least(start, end, threshold));
+            if !shadowed {
+                occ.entry(name).or_default().insert(start, end);
+                keep[idx] = true;
+            }
+        }
+        return keep;
+    }
+
+    let mut occ: HashMap<&str, BinnedIntervals> = HashMap::new();
+    for (idx, (_, rec, _)) in scored.iter().enumerate() {
         if rec.qend <= rec.qstart || rec.tend <= rec.tstart {
             continue;
         }
@@ -237,14 +249,9 @@ fn single_axis_pass(
         } else {
             (rec.tname.as_str(), rec.tstart, rec.tend)
         };
-        let len = end - start;
-        let shadowed = if max_occ == 1 {
-            occ.get_mut(name)
-                .is_some_and(|b| b.covered_bp_at_least(start, end, len.div_ceil(2)))
-        } else {
-            occ.get_mut(name)
-                .is_some_and(|b| b.overlap_count(start, end, max_occ) >= max_occ)
-        };
+        let shadowed = occ
+            .get_mut(name)
+            .is_some_and(|b| b.overlap_count(start, end, max_occ) >= max_occ);
         if !shadowed {
             occ.entry(name).or_default().insert(start, end);
             keep[idx] = true;
@@ -253,20 +260,27 @@ fn single_axis_pass(
     keep
 }
 
-pub(super) fn net_top_k_partition_with_mode(
+pub(super) fn net_top_k_partition_opts(
     mut scored: ScoredPafVec,
     max_occ: usize,
     mode: NetScoreMode,
+    keep_dropped: bool,
 ) -> (ScoredPafVec, ScoredPafVec) {
     if max_occ == 0 {
-        scored.sort_unstable_by(|a, b| paf_tie_key(&a.0).cmp(&paf_tie_key(&b.0)));
-        return (Vec::new(), scored);
+        if keep_dropped {
+            scored.sort_unstable_by(|a, b| paf_tie_key(&a.0).cmp(&paf_tie_key(&b.0)));
+            return (Vec::new(), scored);
+        }
+        return (Vec::new(), Vec::new());
     }
-    scored.sort_unstable_by(|a, b| {
-        net_rank_score(&b.0, &b.1, mode)
-            .total_cmp(&net_rank_score(&a.0, &a.1, mode))
-            .then_with(|| b.1.mdl_bits.total_cmp(&a.1.mdl_bits))
-            .then_with(|| paf_tie_key(&a.0).cmp(&paf_tie_key(&b.0)))
+    let mut ranked: Vec<(f64, PafRecord, ScoreResult)> = scored
+        .into_iter()
+        .map(|(rec, res)| (net_rank_score(&rec, &res, mode), rec, res))
+        .collect();
+    ranked.sort_unstable_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| b.2.mdl_bits.total_cmp(&a.2.mdl_bits))
+            .then_with(|| paf_tie_key(&a.1).cmp(&paf_tie_key(&b.1)))
     });
 
     let mut kept = Vec::new();
@@ -275,47 +289,64 @@ pub(super) fn net_top_k_partition_with_mode(
     if mode == NetScoreMode::LogLengthAni {
         // Symmetric two-axis reciprocal-best netting (query-best ∩ target-best): a deleted-region
         // paralog that loses on target cannot fall through to steal an unrelated free target copy.
-        let keep_q = single_axis_pass(&scored, max_occ, true);
-        let keep_t = single_axis_pass(&scored, max_occ, false);
-        for (idx, pair) in scored.into_iter().enumerate() {
+        let keep_q = single_axis_pass(&ranked, max_occ, true);
+        let keep_t = single_axis_pass(&ranked, max_occ, false);
+        for (idx, (_, rec, res)) in ranked.into_iter().enumerate() {
             if keep_q[idx] && keep_t[idx] {
-                kept.push(pair);
-            } else {
-                dropped.push(pair);
+                kept.push((rec, res));
+            } else if keep_dropped {
+                dropped.push((rec, res));
             }
         }
     } else {
-        let mut occ_q: HashMap<String, BinnedIntervals> = HashMap::new();
-        let mut occ_t: HashMap<String, BinnedIntervals> = HashMap::new();
-        for (rec, res) in scored {
+        // Intern query and target contig names once to avoid cloning `String` keys per kept record.
+        let mut q_ids: HashMap<String, usize> = HashMap::new();
+        let mut t_ids: HashMap<String, usize> = HashMap::new();
+        let mut occ_q: Vec<BinnedIntervals> = Vec::new();
+        let mut occ_t: Vec<BinnedIntervals> = Vec::new();
+        for (_, rec, res) in ranked {
             let q_len = rec.qend.saturating_sub(rec.qstart);
             let t_len = rec.tend.saturating_sub(rec.tstart);
             let shadowed = q_len == 0
                 || t_len == 0
-                || occ_q
-                    .get_mut(&rec.qname)
-                    .is_some_and(|idx| idx.overlap_count(rec.qstart, rec.qend, max_occ) >= max_occ)
-                || occ_t
-                    .get_mut(&rec.tname)
-                    .is_some_and(|idx| idx.overlap_count(rec.tstart, rec.tend, max_occ) >= max_occ);
+                || q_ids.get(rec.qname.as_str()).is_some_and(|&id| {
+                    occ_q[id].overlap_count(rec.qstart, rec.qend, max_occ) >= max_occ
+                })
+                || t_ids.get(rec.tname.as_str()).is_some_and(|&id| {
+                    occ_t[id].overlap_count(rec.tstart, rec.tend, max_occ) >= max_occ
+                });
             if shadowed {
-                dropped.push((rec, res));
+                if keep_dropped {
+                    dropped.push((rec, res));
+                }
                 continue;
             }
-            occ_q
-                .entry(rec.qname.clone())
-                .or_default()
-                .insert(rec.qstart, rec.qend);
-            occ_t
-                .entry(rec.tname.clone())
-                .or_default()
-                .insert(rec.tstart, rec.tend);
+            let qid = if let Some(&id) = q_ids.get(rec.qname.as_str()) {
+                id
+            } else {
+                let id = occ_q.len();
+                q_ids.insert(rec.qname.clone(), id);
+                occ_q.push(BinnedIntervals::default());
+                id
+            };
+            let tid = if let Some(&id) = t_ids.get(rec.tname.as_str()) {
+                id
+            } else {
+                let id = occ_t.len();
+                t_ids.insert(rec.tname.clone(), id);
+                occ_t.push(BinnedIntervals::default());
+                id
+            };
+            occ_q[qid].insert(rec.qstart, rec.qend);
+            occ_t[tid].insert(rec.tstart, rec.tend);
             kept.push((rec, res));
         }
     }
 
     kept.sort_unstable_by(|a, b| paf_tie_key(&a.0).cmp(&paf_tie_key(&b.0)));
-    dropped.sort_unstable_by(|a, b| paf_tie_key(&a.0).cmp(&paf_tie_key(&b.0)));
+    if keep_dropped {
+        dropped.sort_unstable_by(|a, b| paf_tie_key(&a.0).cmp(&paf_tie_key(&b.0)));
+    }
     (kept, dropped)
 }
 
@@ -326,7 +357,7 @@ pub fn net_top_k_records(
     scored: Vec<(PafRecord, ScoreResult)>,
     max_occ: usize,
 ) -> Vec<(PafRecord, ScoreResult)> {
-    net_top_k_partition_with_mode(scored, max_occ, NetScoreMode::Mdl).0
+    net_top_k_partition_opts(scored, max_occ, NetScoreMode::Mdl, false).0
 }
 
 /// Net scored PAF records deterministically under the requested [`NetScoreMode`] ranking,
@@ -337,5 +368,5 @@ pub fn net_top_k_records_with_mode(
     max_occ: usize,
     mode: NetScoreMode,
 ) -> Vec<(PafRecord, ScoreResult)> {
-    net_top_k_partition_with_mode(scored, max_occ, mode).0
+    net_top_k_partition_opts(scored, max_occ, mode, false).0
 }

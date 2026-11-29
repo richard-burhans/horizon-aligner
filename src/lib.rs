@@ -36,9 +36,10 @@ pub use formats::{
     build_ucsc_chains, build_ucsc_nets, format_gfa_blocks_runs, format_gfa_paralog_tags,
     format_gfa_summary_runs, format_maf_blocks_runs, format_maf_blocks_runs_avoiding_gaps,
     format_ucsc_chains, format_ucsc_nets, matches_sample_prefix, parse_maf_s_line,
-    parse_two_row_maf_blocks, parse_ucsc_chains, prune_resolved_dup_clusters, read_fasta_contigs,
-    read_vm_hwm_kb, resolve_alignment_duplications_mdl, strip_sample_prefix,
-    write_ucsc_chain_and_net_files, write_ucsc_chains, write_ucsc_nets,
+    parse_two_row_maf_blocks, parse_ucsc_chains, parse_ucsc_chains_reader,
+    prune_resolved_dup_clusters, read_fasta_contigs, read_vm_hwm_kb, read_vm_hwm_mb,
+    resolve_alignment_duplications_mdl, strip_sample_prefix, write_ucsc_chain_and_net_files,
+    write_ucsc_chains, write_ucsc_nets,
 };
 pub use io_util::{AtomicTempFile, ProgressLogger};
 pub use mdl::{

@@ -14,6 +14,23 @@ pub struct AlignedRun {
 }
 
 impl AlignedRun {
+    /// Return the 0-based half-open forward query interval `[y_lo, y_hi)` covered by this run.
+    ///
+    /// For forward runs (`!is_rc`), this is `[y_start, y_start + len)`. For reverse-complement
+    /// runs (`is_rc`), `y_start` is the inclusive upper base, so the covered forward interval is
+    /// `[y_start + 1 - len, y_start + 1)`.
+    #[inline]
+    #[must_use]
+    pub const fn y_fwd_interval(&self) -> (usize, usize) {
+        if self.is_rc {
+            let y_hi = self.y_start.saturating_add(1);
+            let y_lo = y_hi.saturating_sub(self.len);
+            (y_lo, y_hi)
+        } else {
+            (self.y_start, self.y_start.saturating_add(self.len))
+        }
+    }
+
     /// Expand this run into `(x, y)` pairs.
     ///
     /// # Panics

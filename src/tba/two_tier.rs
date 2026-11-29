@@ -201,12 +201,23 @@ impl TwoTierPlan {
     /// and return the combined `(tip, hinge, similarity)` assignments.
     ///
     /// # Errors
-    /// Returns an error if any species is missing from `sp_to_idx`.
+    /// Returns an error if any species is missing from `sp_to_idx`, `sim` is too small for the
+    /// mapped indices, or `unassigned_tips` is non-empty when `hinges` is empty.
     pub fn finalize_assignments(
         &self,
         sim: &[Vec<f64>],
         sp_to_idx: &HashMap<&str, usize>,
     ) -> Result<Vec<(String, String, f64)>> {
+        let lookup_sim = |ti: usize, hi: usize, tip: &str, hinge: &str| -> Result<f64> {
+            sim.get(ti)
+                .and_then(|row| row.get(hi))
+                .copied()
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "similarity matrix index ({ti}, {hi}) out of bounds for `{tip}` -> `{hinge}`"
+                    )
+                })
+        };
         let mut out = Vec::with_capacity(self.explicit_tips.len() + self.unassigned_tips.len());
         for (tip, hinge) in &self.explicit_tips {
             let ti = *sp_to_idx
@@ -215,25 +226,31 @@ impl TwoTierPlan {
             let hi = *sp_to_idx
                 .get(hinge.as_str())
                 .ok_or_else(|| anyhow::anyhow!("missing index for hinge `{hinge}`"))?;
-            out.push((tip.clone(), hinge.clone(), sim[ti][hi]));
+            out.push((tip.clone(), hinge.clone(), lookup_sim(ti, hi, tip, hinge)?));
         }
-        for tip in &self.unassigned_tips {
-            let ti = *sp_to_idx
-                .get(tip.as_str())
-                .ok_or_else(|| anyhow::anyhow!("missing index for tip `{tip}`"))?;
-            let mut best_h = &self.hinges[0];
-            let mut best_sim = -1.0_f64;
-            for h in &self.hinges {
-                let hi = *sp_to_idx
-                    .get(h.as_str())
-                    .ok_or_else(|| anyhow::anyhow!("missing index for hinge `{h}`"))?;
-                let s = sim[ti][hi];
-                if s > best_sim {
-                    best_sim = s;
-                    best_h = h;
+        if !self.unassigned_tips.is_empty() {
+            let first_hinge = self
+                .hinges
+                .first()
+                .ok_or_else(|| anyhow::anyhow!("cannot assign unassigned tips with zero hinges"))?;
+            for tip in &self.unassigned_tips {
+                let ti = *sp_to_idx
+                    .get(tip.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("missing index for tip `{tip}`"))?;
+                let mut best_h = first_hinge;
+                let mut best_sim = -1.0_f64;
+                for h in &self.hinges {
+                    let hi = *sp_to_idx
+                        .get(h.as_str())
+                        .ok_or_else(|| anyhow::anyhow!("missing index for hinge `{h}`"))?;
+                    let s = lookup_sim(ti, hi, tip, h)?;
+                    if s > best_sim {
+                        best_sim = s;
+                        best_h = h;
+                    }
                 }
+                out.push((tip.clone(), best_h.clone(), best_sim.max(0.0)));
             }
-            out.push((tip.clone(), best_h.clone(), best_sim.max(0.0)));
         }
         Ok(out)
     }

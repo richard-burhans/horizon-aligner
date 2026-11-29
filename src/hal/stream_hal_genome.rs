@@ -275,10 +275,13 @@ impl StreamGenomeHandle {
                     ),
                 ));
             }
-            let name_n = usize::try_from(sn_rdr.total_elems()).unwrap_or(0);
+            let max_names = self.seq_offsets.len().saturating_sub(1);
+            let name_n = usize::try_from(sn_rdr.total_elems())
+                .unwrap_or(0)
+                .min(max_names);
             let name_bytes = sn_rdr.read_elem_range(r, 0, name_n)?;
             let seqnames = decode_hal_seq_names(&name_bytes, sn_rdr.elem_size());
-            let n = seqnames.len().min(self.seq_offsets.len().saturating_sub(1));
+            let n = seqnames.len().min(max_names);
             self.sequences.reserve(n);
             self.seq_name_to_idx.reserve(n);
             for i in 0..n {

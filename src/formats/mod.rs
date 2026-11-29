@@ -7,7 +7,7 @@ mod ucsc_net;
 pub use ucsc::{
     UcscChain, UcscChainBlock, UcscNetFill, UcscNetGap, UcscTargetNet, build_ucsc_chains,
     build_ucsc_nets, format_ucsc_chains, format_ucsc_nets, parse_ucsc_chains,
-    write_ucsc_chain_and_net_files, write_ucsc_chains, write_ucsc_nets,
+    parse_ucsc_chains_reader, write_ucsc_chain_and_net_files, write_ucsc_chains, write_ucsc_nets,
 };
 
 mod dup_resolve;
@@ -33,6 +33,13 @@ pub fn read_vm_hwm_kb() -> Option<usize> {
         }
     }
     None
+}
+
+/// Read peak resident memory (`VmHWM` in MiB) from `/proc/self/status` on Linux (or `0.0` when unavailable).
+#[must_use]
+pub fn read_vm_hwm_mb() -> f64 {
+    #[allow(clippy::cast_precision_loss)]
+    read_vm_hwm_kb().map_or(0.0, |kb| kb as f64 / 1024.0)
 }
 
 /// Check whether `name` equals `prefix` or starts with `prefix` followed by `.`, `#`, or `:`.

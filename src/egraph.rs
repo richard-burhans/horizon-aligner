@@ -247,7 +247,7 @@ fn sorted_class_nodes(eg: &EGraph, id: usize) -> Vec<ENode> {
     let mut nodes: Vec<ENode> = eg
         .classes
         .get(&id)
-        .map_or_default(|s| s.iter().cloned().collect());
+        .map_or_else(Vec::new, |s| s.iter().cloned().collect());
     nodes.sort_unstable_by(|a, b| a.op.cmp(&b.op).then_with(|| a.children.cmp(&b.children)));
     nodes
 }
@@ -458,18 +458,27 @@ impl MdlCostModel {
         }
     }
 
-    /// Bit overhead for a `k`-copy tandem repeat (`k >= 2`): `(k - 1) * dup_header_bits`
-    /// (one residual-stream framing header per extra copy) plus the Elias-gamma copy-count delta
-    /// `2 * floor(log2(k)) + 1 - 3` (so `k = 2` equals `dup_header_bits` identically, and every
-    /// `k >= 2` rejects JC69-saturated `d = 0.75` noise at `K = 2`).
+    /// Bit overhead for a `k`-copy tandem repeat (`k >= 2`) over `leaf_count` leaf blocks:
+    /// `(k - 1) * leaf_count * dup_header_bits` (one residual-stream framing header per extra
+    /// leaf copy) plus the Elias-gamma copy-count delta `2 * floor(log2(k)) + 1 - 3` (so `k = 2`
+    /// with 1 leaf equals `dup_header_bits` identically, and every `k >= 2` rejects JC69-saturated
+    /// `d = 0.75` noise).
     #[must_use]
-    pub fn repeat_header_bits(&self, k: usize) -> f64 {
+    pub fn repeat_header_bits_for_leaves(&self, k: usize, leaf_count: usize) -> f64 {
         let k_clamped = k.max(2);
         #[allow(clippy::cast_precision_loss)]
         let extra = (k_clamped - 1) as f64;
         #[allow(clippy::cast_precision_loss)]
+        let leaf_scale = leaf_count.max(1) as f64;
+        #[allow(clippy::cast_precision_loss)]
         let gamma_k = 2.0 * (k_clamped as f64).log2().floor() + 1.0;
-        extra * self.dup_header_bits + (gamma_k - 3.0)
+        extra * leaf_scale * self.dup_header_bits + (gamma_k - 3.0)
+    }
+
+    /// Bit overhead for a single-leaf `k`-copy tandem repeat (`k >= 2`).
+    #[must_use]
+    pub fn repeat_header_bits(&self, k: usize) -> f64 {
+        self.repeat_header_bits_for_leaves(k, 1)
     }
 
     /// Description length (bits) of a leaf block `label`.
@@ -621,12 +630,7 @@ pub fn extract_min_mdl_cost(eg: &EGraph, root: usize, model: &MdlCostModel) -> O
                         let extra_copies = (k - 1) as f64;
                         #[allow(clippy::cast_precision_loss)]
                         let total_copies = k as f64;
-                        #[allow(clippy::cast_precision_loss)]
-                        let leaf_scale = leaves.max(1) as f64;
-                        #[allow(clippy::cast_precision_loss)]
-                        let gamma_k = 2.0 * (k.max(2) as f64).log2().floor() + 1.0;
-                        let header =
-                            extra_copies * leaf_scale * model.dup_header_bits + (gamma_k - 3.0);
+                        let header = model.repeat_header_bits_for_leaves(k, leaves);
                         let cost = c + header + extra_copies * res;
                         if best.get(&eid).is_none_or(|(cur, _, _, _)| cost < *cur) {
                             best.insert(

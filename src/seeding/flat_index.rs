@@ -70,9 +70,10 @@ impl FlatSeedIndex {
 
         pairs.sort_unstable();
 
-        let mut keys = Vec::with_capacity(pairs.len());
-        let mut pos = Vec::with_capacity(pairs.len());
-        let mut i = 0;
+        // Compact out over-represented seeds (> max_occ) in place before splitting SoA vectors so
+        // `keys` and `pos` allocate exact final capacity without `shrink_to_fit()` reallocation.
+        let mut write = 0usize;
+        let mut i = 0usize;
         while i < pairs.len() {
             let k = pairs[i].0;
             let mut j = i + 1;
@@ -80,16 +81,22 @@ impl FlatSeedIndex {
                 j += 1;
             }
             if j - i <= max_occ {
-                for &(key, p) in &pairs[i..j] {
-                    keys.push(key);
-                    pos.push(p);
+                if write != i {
+                    pairs.copy_within(i..j, write);
                 }
+                write += j - i;
             }
             i = j;
         }
+        pairs.truncate(write);
+
+        let mut keys = Vec::with_capacity(write);
+        let mut pos = Vec::with_capacity(write);
+        for &(key, p) in &pairs {
+            keys.push(key);
+            pos.push(p);
+        }
         drop(pairs);
-        keys.shrink_to_fit();
-        pos.shrink_to_fit();
 
         let (buckets, bucket_shift) = if keys.len() >= 32_768 && u32::try_from(keys.len()).is_ok() {
             let max_key = *keys.last().unwrap_or(&0);

@@ -36,7 +36,7 @@ struct LiftCliArgs {
     to_chroms: HashSet<String>,
 }
 
-const USAGE: &str = "usage: horizon_lift (--gfa <file.gfa[.gz]|-> --from <sample> --to <sample> | --chain <file.chain[.gz]|->) (--bed <in.bed> | --gff <in.gff3>) [--out <out.bed>] [--unmapped <unmapped.bed>] [--min-frac 0.0] [--bridge-bp N] [--to-chrom C1,C2]";
+const USAGE: &str = "usage: horizon_lift (--gfa <file.gfa[.gz]|-> --from <sample> --to <sample> | --chain <file.chain[.gz]|->) (--bed <in.bed> | --gff <in.gff3>) [--out <out.bed>] [--unmapped <unmapped.bed>] [--min-frac 0.0] [--bridge-bp N | --bridge-chain] [--to-chrom C1,C2]";
 
 #[allow(clippy::too_many_lines)]
 fn parse_args() -> Result<Option<LiftCliArgs>> {
@@ -141,6 +141,10 @@ fn parse_args() -> Result<Option<LiftCliArgs>> {
                     .context("parsing --bridge-bp")?;
                 i += 2;
             }
+            "--bridge-chain" => {
+                bridge_bp = usize::MAX;
+                i += 1;
+            }
             _ => bail!("unknown argument '{}'", args[i]),
         }
     }
@@ -242,8 +246,7 @@ fn main() -> Result<()> {
         uw.finish()?;
     }
 
-    #[allow(clippy::cast_precision_loss)]
-    let hwm_mb = horizon_aligner::read_vm_hwm_kb().map_or(0.0, |kb| kb as f64 / 1024.0);
+    let hwm_mb = horizon_aligner::read_vm_hwm_mb();
     eprintln!(
         "horizon_lift: features={} exact={} partial={} split={} unmapped={} elapsed={:.2}s peak_rss_mb={:.1}",
         features.len(),

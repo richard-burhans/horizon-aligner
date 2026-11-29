@@ -1,7 +1,7 @@
 # ADR-008: Regional Locus ProbCons Consistency, BioNJ Trees, and Library-Only Primitives
 
 ## Status
-Accepted (implemented in `src/mdl/{consistency,squint,train}.rs`, `src/tba/tree.rs`, `src/seeding/{cdbg,tantan}.rs`, and `src/bin/horizon_locus.rs`, hardened in Passes A–C)
+Accepted — `tantan`, `train`, and `squint` subsequently graduated to CLI flags (`horizon_wga --tantan`, `horizon_tba --tantan`, `horizon_wga --train-hmm`, `horizon_locus --repair-frameshifts`); `cdbg` and `PowerSumSketch` remain library-only primitives.
 
 ## Date
 2026-11-25

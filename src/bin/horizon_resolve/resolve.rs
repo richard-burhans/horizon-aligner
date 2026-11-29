@@ -3,8 +3,7 @@ use horizon_aligner::egraph::{
     EGraph, Expr, MdlCostModel, build_seq_expr, extract_min_mdl_cost, saturate_synteny,
 };
 use horizon_aligner::gfa::{
-    GfaPathRef, GfaRecordRef, GfaWalkRef, parse_path_steps, parse_walk_steps,
-    stream_gfa_record_refs,
+    GfaPathRef, GfaRecordRef, GfaWalkRef, iter_path_steps, iter_walk_steps, stream_gfa_record_refs,
 };
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -190,16 +189,18 @@ fn format_distinct_factored_expr(steps: &[PackedStep], graph: &PackedGraph) -> S
     expr
 }
 
-fn resolve_window(
+fn resolve_window_into(
     steps: &[PackedStep],
     graph: &PackedGraph,
     divergence: f64,
     collapse_dups: bool,
     want_tags: bool,
     stats: &mut ResolveStats,
-) -> (Vec<PackedStep>, Option<String>) {
+    out_steps: &mut Vec<PackedStep>,
+) -> Option<String> {
     if steps.len() <= 1 {
-        return (steps.to_vec(), None);
+        out_steps.extend_from_slice(steps);
+        return None;
     }
 
     stats.windows_evaluated += 1;
@@ -226,6 +227,7 @@ fn resolve_window(
         if run_len >= 2 {
             invs_factored += run_len - 1;
         }
+        out_steps.extend_from_slice(steps);
         if invs_factored > 0 {
             stats.windows_simplified += 1;
             stats.invs_factored += invs_factored;
@@ -234,10 +236,9 @@ fn resolve_window(
                 stats.total_mdl_bits_saved +=
                     (invs_factored as f64) * MdlCostModel::default().inv_op_bits;
             }
-            let tag = want_tags.then(|| format_distinct_factored_expr(steps, graph));
-            return (steps.to_vec(), tag);
+            return want_tags.then(|| format_distinct_factored_expr(steps, graph));
         }
-        return (steps.to_vec(), None);
+        return None;
     }
 
     let names: Vec<std::borrow::Cow<'_, str>> =
@@ -250,7 +251,8 @@ fn resolve_window(
 
     let mut eg = EGraph::new();
     let Some(root) = build_seq_expr(&mut eg, &blocks) else {
-        return (steps.to_vec(), None);
+        out_steps.extend_from_slice(steps);
+        return None;
     };
 
     let mut model = MdlCostModel::from_egraph(&eg);
@@ -265,7 +267,8 @@ fn resolve_window(
     let raw_cost = extract_min_mdl_cost(&eg, root, &model).map_or(0.0, |(c, _)| c);
     saturate_synteny(&mut eg, 6, 4096);
     let Some((opt_cost, expr)) = extract_min_mdl_cost(&eg, root, &model) else {
-        return (steps.to_vec(), None);
+        out_steps.extend_from_slice(steps);
+        return None;
     };
 
     let (dups, _) = count_ops(&expr);
@@ -279,7 +282,8 @@ fn resolve_window(
         .filter_map(|(name, f)| graph.get_id(name).map(|id| PackedStep::new(id, f)))
         .collect();
     if resolved.len() != expected_len || (resolved.is_empty() && !steps.is_empty()) {
-        return (steps.to_vec(), None);
+        out_steps.extend_from_slice(steps);
+        return None;
     }
 
     // Count factored inversion operators (`inv(seq(b, a))` replacing separate `inv(a), inv(b)`),
@@ -299,9 +303,11 @@ fn resolve_window(
         if raw_cost > opt_cost {
             stats.total_mdl_bits_saved += raw_cost - opt_cost;
         }
-        (resolved, Some(format_expr(&expr)))
+        out_steps.extend_from_slice(&resolved);
+        Some(format_expr(&expr))
     } else {
-        (steps.to_vec(), None)
+        out_steps.extend_from_slice(steps);
+        None
     }
 }
 
@@ -374,16 +380,15 @@ fn decompose_and_resolve(
         }
         let win_div = divergence_override
             .unwrap_or_else(|| estimate_window_divergence(&steps[i..j], &graph.is_anchor));
-        let (win_steps, win_tag) = resolve_window(
+        if let Some(t) = resolve_window_into(
             &steps[i..j],
             graph,
             win_div,
             collapse_dups,
             want_tags,
             stats,
-        );
-        out_steps.extend(win_steps);
-        if let Some(t) = win_tag {
+            &mut out_steps,
+        ) {
             tags.push(t);
         }
         i = j;
@@ -411,10 +416,8 @@ fn emit_resolved_path<W: Write>(
     out: &mut W,
 ) -> Result<()> {
     stats.paths_seen += 1;
-    let raw_steps = parse_path_steps(p.segment_names);
-    let steps: Vec<PackedStep> = raw_steps
-        .iter()
-        .filter_map(|&(s, f)| ctx.graph.get_id(s).map(|id| PackedStep::new(id, f)))
+    let steps: Vec<PackedStep> = iter_path_steps(p.segment_names)
+        .filter_map(|(s, f)| ctx.graph.get_id(s).map(|id| PackedStep::new(id, f)))
         .collect();
     let (resolved, _) = decompose_and_resolve(
         &steps,
@@ -434,13 +437,15 @@ fn emit_resolved_path<W: Write>(
         for &step in &steps {
             total_bp = total_bp.saturating_add(ctx.graph.seg_len(step.id()));
         }
-        for win in steps.windows(2) {
-            if let Some(&ov) = ctx
-                .graph
-                .link_overlaps
-                .get(&PackedEdge::directed(win[0], win[1]))
-            {
-                total_bp = total_bp.saturating_sub(ov as usize);
+        if !ctx.graph.link_overlaps.is_empty() {
+            for win in steps.windows(2) {
+                if let Some(&ov) = ctx
+                    .graph
+                    .link_overlaps
+                    .get(&PackedEdge::directed(win[0], win[1]))
+                {
+                    total_bp = total_bp.saturating_sub(ov as usize);
+                }
             }
         }
         let (sample, hap, seq_id) = parse_path_sample_fields(p.name);
@@ -453,16 +458,16 @@ fn emit_resolved_path<W: Write>(
             steps,
         });
     }
-    let mut seg_str = String::with_capacity(resolved.len().saturating_mul(6));
+    write!(out, "P\t{}\t", p.name)?;
     for (idx, &step) in resolved.iter().enumerate() {
         if idx > 0 {
-            seg_str.push(',');
+            out.write_all(b",")?;
         }
-        ctx.graph.push_name(step.id(), &mut seg_str);
-        seg_str.push(if step.fwd() { '+' } else { '-' });
+        ctx.graph.write_name(step.id(), out)?;
+        out.write_all(if step.fwd() { b"+" } else { b"-" })?;
     }
     let overlaps = if same_steps { p.overlaps } else { "*" };
-    writeln!(out, "P\t{}\t{}\t{}", p.name, seg_str, overlaps)?;
+    writeln!(out, "\t{overlaps}")?;
     Ok(())
 }
 
@@ -481,10 +486,8 @@ fn emit_resolved_walk<W: Write>(
     out: &mut W,
 ) -> Result<()> {
     stats.walks_seen += 1;
-    let raw_steps = parse_walk_steps(w.walk);
-    let steps: Vec<PackedStep> = raw_steps
-        .iter()
-        .filter_map(|&(s, f)| ctx.graph.get_id(s).map(|id| PackedStep::new(id, f)))
+    let steps: Vec<PackedStep> = iter_walk_steps(w.walk)
+        .filter_map(|(s, f)| ctx.graph.get_id(s).map(|id| PackedStep::new(id, f)))
         .collect();
     let (resolved, tags) = decompose_and_resolve(
         &steps,
@@ -496,33 +499,36 @@ fn emit_resolved_walk<W: Write>(
         stats,
     );
     record_interned_edges(&resolved, used_edges);
-    let mut walk_str = String::with_capacity(resolved.len().saturating_mul(6));
-    let mut resolved_bp = 0usize;
-    let mut all_known = true;
-    for &step in &resolved {
-        walk_str.push(if step.fwd() { '>' } else { '<' });
-        ctx.graph.push_name(step.id(), &mut walk_str);
-        let slen = ctx.graph.seg_len(step.id());
-        if slen == 0 {
-            all_known = false;
-        } else {
-            resolved_bp = resolved_bp.saturating_add(slen);
-        }
-    }
-    for win in resolved.windows(2) {
-        if let Some(&ov) = ctx
-            .graph
-            .link_overlaps
-            .get(&PackedEdge::directed(win[0], win[1]))
-        {
-            resolved_bp = resolved_bp.saturating_sub(ov as usize);
-        }
-    }
     let same_steps = resolved == steps;
-    let end_pos = if !same_steps && all_known && resolved_bp > 0 {
-        w.start.saturating_add(resolved_bp)
-    } else {
+    let end_pos = if same_steps {
         w.end
+    } else {
+        let mut resolved_bp = 0usize;
+        let mut all_known = true;
+        for &step in &resolved {
+            let slen = ctx.graph.seg_len(step.id());
+            if slen == 0 {
+                all_known = false;
+            } else {
+                resolved_bp = resolved_bp.saturating_add(slen);
+            }
+        }
+        if !ctx.graph.link_overlaps.is_empty() {
+            for win in resolved.windows(2) {
+                if let Some(&ov) = ctx
+                    .graph
+                    .link_overlaps
+                    .get(&PackedEdge::directed(win[0], win[1]))
+                {
+                    resolved_bp = resolved_bp.saturating_sub(ov as usize);
+                }
+            }
+        }
+        if all_known && resolved_bp > 0 {
+            w.start.saturating_add(resolved_bp)
+        } else {
+            w.end
+        }
     };
     if let Some(cap) = vcf_capture {
         // Normalize PanSN `sample#hap` when encoded inside `w.sample` (e.g. `HG002#1` with hap `0`)
@@ -548,39 +554,32 @@ fn emit_resolved_walk<W: Write>(
             steps,
         });
     }
-    let extra_tags: String = if let Some(raw_tags) = w.tags {
-        let kept: Vec<&str> = raw_tags
-            .split('\t')
-            .filter(|t| !(ctx.cli.tag_walks && !tags.is_empty() && t.starts_with("EG:Z:")))
-            .collect();
-        if kept.is_empty() {
-            String::new()
-        } else {
-            format!("\t{}", kept.join("\t"))
-        }
-    } else {
-        String::new()
-    };
-    if ctx.cli.tag_walks && !tags.is_empty() {
-        writeln!(
-            out,
-            "W\t{}\t{}\t{}\t{}\t{}\t{}{}\tEG:Z:{}",
-            w.sample,
-            w.haplotype,
-            w.seq_id,
-            w.start,
-            end_pos,
-            walk_str,
-            extra_tags,
-            tags.join(";")
-        )?;
-    } else {
-        writeln!(
-            out,
-            "W\t{}\t{}\t{}\t{}\t{}\t{}{}",
-            w.sample, w.haplotype, w.seq_id, w.start, end_pos, walk_str, extra_tags
-        )?;
+    write!(
+        out,
+        "W\t{}\t{}\t{}\t{}\t{}\t",
+        w.sample, w.haplotype, w.seq_id, w.start, end_pos
+    )?;
+    for &step in &resolved {
+        out.write_all(if step.fwd() { b">" } else { b"<" })?;
+        ctx.graph.write_name(step.id(), out)?;
     }
+    if let Some(raw_tags) = w.tags {
+        for tag in raw_tags.split('\t') {
+            if !(ctx.cli.tag_walks && !tags.is_empty() && tag.starts_with("EG:Z:")) {
+                write!(out, "\t{tag}")?;
+            }
+        }
+    }
+    if ctx.cli.tag_walks && !tags.is_empty() {
+        out.write_all(b"\tEG:Z:")?;
+        for (idx, tag) in tags.iter().enumerate() {
+            if idx > 0 {
+                out.write_all(b";")?;
+            }
+            out.write_all(tag.as_bytes())?;
+        }
+    }
+    out.write_all(b"\n")?;
     Ok(())
 }
 

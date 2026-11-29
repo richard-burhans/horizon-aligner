@@ -6,10 +6,11 @@
 //! - In **`.net`**, `fill` and `gap` query intervals (`qStart`, `qSize`) are **always** in
 //!   0-based forward (`+`) strand coordinates, even when `qStrand == '-'`.
 
+use crate::io_util::read_bounded_line;
 use crate::mdl::AlignedRun;
 use crate::seeding::complement_base;
 use anyhow::{Context, Result, bail};
-use std::io::Write;
+use std::io::{BufRead, Write};
 
 pub use super::ucsc_net::{
     UcscNetFill, UcscNetGap, UcscTargetNet, build_ucsc_nets, format_ucsc_nets,
@@ -411,16 +412,26 @@ pub fn format_ucsc_chains(chains: &[UcscChain]) -> String {
     String::from_utf8(buf).unwrap_or_default()
 }
 
-/// Parse UCSC `.chain` text into validated [`UcscChain`] records.
+/// Maximum bytes allowed for a single UCSC `.chain` line (defends against decompression bombs).
+const MAX_CHAIN_LINE_BYTES: usize = 64 * 1024;
+
+/// Stream and parse UCSC `.chain` text from any [`BufRead`] source into [`UcscChain`] records.
+///
+/// Uses bounded per-line reads and zero per-line token `Vec` allocations, validating checked
+/// coordinate bounds on every chain block.
 ///
 /// # Errors
-/// Returns an error if a header or data line is malformed or violates UCSC coordinate invariants.
-pub fn parse_ucsc_chains(text: &str) -> Result<Vec<UcscChain>> {
+/// Returns an error if a line exceeds safety bounds, any chain header or block line is malformed,
+/// or block coordinates overflow / fail to match the header span.
+#[allow(clippy::too_many_lines)]
+pub fn parse_ucsc_chains_reader<R: BufRead>(mut reader: R) -> Result<Vec<UcscChain>> {
     let mut out = Vec::new();
     let mut cur: Option<(UcscChain, usize, usize)> = None;
+    let mut raw = String::new();
+    let mut line_no = 0usize;
 
-    for (line_idx, raw) in text.lines().enumerate() {
-        let line_no = line_idx + 1;
+    while read_bounded_line(&mut reader, &mut raw, MAX_CHAIN_LINE_BYTES, "UCSC chain")? > 0 {
+        line_no += 1;
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             if let Some((ch, t_cur, q_cur)) = cur.take() {
@@ -435,28 +446,45 @@ pub fn parse_ucsc_chains(text: &str) -> Result<Vec<UcscChain>> {
         }
         if let Some(rest) = line.strip_prefix("chain ") {
             if let Some((ch, t_cur, q_cur)) = cur.take() {
-                anyhow::ensure!(t_cur == ch.t_end && q_cur == ch.q_end);
+                anyhow::ensure!(
+                    t_cur == ch.t_end && q_cur == ch.q_end,
+                    "UCSC chain {} span mismatch before line {line_no}",
+                    ch.id
+                );
                 out.push(ch);
             }
-            let f: Vec<&str> = rest.split_whitespace().collect();
+            let mut it = rest.split_ascii_whitespace();
+            let mut next_field = || -> Result<&str> {
+                it.next().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "malformed chain header at line {line_no}: expected 12 fields after 'chain'"
+                    )
+                })
+            };
+            let score: i64 = next_field()?.parse().context("chain score")?;
+            let t_name = next_field()?.to_owned();
+            let t_size: usize = next_field()?.parse().context("chain tSize")?;
+            let t_strand = next_field()?;
             anyhow::ensure!(
-                f.len() == 12,
-                "malformed chain header at line {line_no}: expected 12 fields after 'chain'"
+                t_strand == "+",
+                "chain tStrand must be '+' at line {line_no}"
             );
-            let score: i64 = f[0].parse().context("chain score")?;
-            let t_size: usize = f[2].parse().context("chain tSize")?;
-            anyhow::ensure!(f[3] == "+", "chain tStrand must be '+' at line {line_no}");
-            let t_start: usize = f[4].parse().context("chain tStart")?;
-            let t_end: usize = f[5].parse().context("chain tEnd")?;
-            let q_size: usize = f[7].parse().context("chain qSize")?;
-            let q_strand = match f[8] {
+            let t_start: usize = next_field()?.parse().context("chain tStart")?;
+            let t_end: usize = next_field()?.parse().context("chain tEnd")?;
+            let q_name = next_field()?.to_owned();
+            let q_size: usize = next_field()?.parse().context("chain qSize")?;
+            let q_strand = match next_field()? {
                 "+" => '+',
                 "-" => '-',
                 other => bail!("invalid chain qStrand `{other}` at line {line_no}"),
             };
-            let q_start: usize = f[9].parse().context("chain qStart")?;
-            let q_end: usize = f[10].parse().context("chain qEnd")?;
-            let id: u64 = f[11].parse().context("chain id")?;
+            let q_start: usize = next_field()?.parse().context("chain qStart")?;
+            let q_end: usize = next_field()?.parse().context("chain qEnd")?;
+            let id: u64 = next_field()?.parse().context("chain id")?;
+            anyhow::ensure!(
+                it.next().is_none(),
+                "malformed chain header at line {line_no}: expected 12 fields after 'chain'"
+            );
             anyhow::ensure!(
                 t_start < t_end && t_end <= t_size && q_start < q_end && q_end <= q_size,
                 "out-of-bounds chain coordinates at line {line_no}"
@@ -464,11 +492,11 @@ pub fn parse_ucsc_chains(text: &str) -> Result<Vec<UcscChain>> {
             let ch = UcscChain {
                 id,
                 score,
-                t_name: f[1].to_owned(),
+                t_name,
                 t_size,
                 t_start,
                 t_end,
-                q_name: f[6].to_owned(),
+                q_name,
                 q_size,
                 q_strand,
                 q_start,
@@ -477,25 +505,50 @@ pub fn parse_ucsc_chains(text: &str) -> Result<Vec<UcscChain>> {
             };
             cur = Some((ch, t_start, q_start));
         } else if let Some((ch, t_cur, q_cur)) = cur.as_mut() {
-            let f: Vec<&str> = line.split_whitespace().collect();
+            let mut it = line.split_ascii_whitespace();
+            let f0 = it
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("invalid chain block line at {line_no}"))?;
+            let f1 = it.next();
+            let f2 = it.next();
             anyhow::ensure!(
-                f.len() == 1 || f.len() == 3,
+                it.next().is_none() && (f1.is_none() || f2.is_some()),
                 "invalid chain block line at {line_no}"
             );
-            let size: usize = f[0].parse().context("chain block size")?;
+            let size: usize = f0.parse().context("chain block size")?;
             anyhow::ensure!(size > 0, "zero-length chain block at line {line_no}");
+            let next_t = t_cur
+                .checked_add(size)
+                .context("chain target coordinate overflow")?;
+            let next_q = q_cur
+                .checked_add(size)
+                .context("chain query coordinate overflow")?;
+            anyhow::ensure!(
+                next_t <= ch.t_end && next_q <= ch.q_end,
+                "UCSC chain {} block exceeds header span at line {line_no}",
+                ch.id
+            );
             ch.blocks.push(UcscChainBlock {
                 t_start: *t_cur,
                 q_start: *q_cur,
                 size,
             });
-            *t_cur += size;
-            *q_cur += size;
-            if f.len() == 3 {
-                let dt: usize = f[1].parse().context("chain dt")?;
-                let dq: usize = f[2].parse().context("chain dq")?;
-                *t_cur += dt;
-                *q_cur += dq;
+            *t_cur = next_t;
+            *q_cur = next_q;
+            if let (Some(dt_s), Some(dq_s)) = (f1, f2) {
+                let dt: usize = dt_s.parse().context("chain dt")?;
+                let dq: usize = dq_s.parse().context("chain dq")?;
+                *t_cur = t_cur
+                    .checked_add(dt)
+                    .context("chain target gap coordinate overflow")?;
+                *q_cur = q_cur
+                    .checked_add(dq)
+                    .context("chain query gap coordinate overflow")?;
+                anyhow::ensure!(
+                    *t_cur <= ch.t_end && *q_cur <= ch.q_end,
+                    "UCSC chain {} gap exceeds header span at line {line_no}",
+                    ch.id
+                );
             } else if let Some((finished, tc, qc)) = cur.take() {
                 anyhow::ensure!(
                     tc == finished.t_end && qc == finished.q_end,
@@ -509,8 +562,37 @@ pub fn parse_ucsc_chains(text: &str) -> Result<Vec<UcscChain>> {
         }
     }
     if let Some((ch, t_cur, q_cur)) = cur.take() {
-        anyhow::ensure!(t_cur == ch.t_end && q_cur == ch.q_end);
+        anyhow::ensure!(
+            t_cur == ch.t_end && q_cur == ch.q_end,
+            "UCSC chain {} span mismatch at EOF",
+            ch.id
+        );
         out.push(ch);
     }
     Ok(out)
+}
+
+/// Parse UCSC `.chain` text into [`UcscChain`] records.
+///
+/// # Errors
+/// Returns an error if any chain header or block line is malformed or coordinates are inconsistent.
+pub fn parse_ucsc_chains(text: &str) -> Result<Vec<UcscChain>> {
+    parse_ucsc_chains_reader(text.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ucsc_chains_rejects_coordinate_overflow_and_oversized_lines() {
+        let overflow_chain = format!(
+            "chain 100 chr1 1000 + 0 100 chr1 1000 + 0 100 1\n10 {} 0\n90\n",
+            usize::MAX
+        );
+        assert!(parse_ucsc_chains(&overflow_chain).is_err());
+
+        let bomb = "a".repeat(MAX_CHAIN_LINE_BYTES + 16);
+        assert!(parse_ucsc_chains_reader(bomb.as_bytes()).is_err());
+    }
 }

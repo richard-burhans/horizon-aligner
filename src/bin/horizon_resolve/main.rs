@@ -6,6 +6,7 @@ mod snarl;
 mod tests_nested;
 mod vcf;
 mod vcf_nested;
+mod vcf_record;
 
 use anyhow::{Context, Result, bail};
 use horizon_aligner::gfa::{SpoolableGfaInput, open_output_writer};
@@ -207,8 +208,7 @@ fn main() -> Result<()> {
         );
     }
 
-    #[allow(clippy::cast_precision_loss)]
-    let hwm_mb = horizon_aligner::read_vm_hwm_kb().map_or(0.0, |kb| kb as f64 / 1024.0);
+    let hwm_mb = horizon_aligner::read_vm_hwm_mb();
     eprintln!(
         "segments={} anchors={} bridges={} components={} paths={} walks={} windows={} simplified={} dups_detected={} dups_collapsed={} invs_factored={} mdl_bits_saved={:.1}{} elapsed_s={:.3} peak_rss_mb={:.1}",
         graph.num_segs(),

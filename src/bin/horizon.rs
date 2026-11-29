@@ -28,7 +28,7 @@ const SUBCOMMANDS: &[(&str, &str, &str)] = &[
     (
         "gfa",
         "horizon_gfa",
-        "Streaming GFA v1.0/v1.1 stats, list-walks, chromosome extract, and incremental rgfa",
+        "Streaming GFA v1.0/v1.1 stats, qc, list-walks, extract, from-maf, and incremental rgfa",
     ),
     (
         "hal",
@@ -38,7 +38,7 @@ const SUBCOMMANDS: &[(&str, &str, &str)] = &[
     (
         "lift",
         "horizon_lift",
-        "Graph-aware BED/GFF3 coordinate liftover with micro-bubble coalescing",
+        "Graph-aware (--gfa) and UCSC .chain (--chain) BED/GFF3 coordinate liftover",
     ),
     (
         "clean",
@@ -58,7 +58,7 @@ const SUBCOMMANDS: &[(&str, &str, &str)] = &[
     (
         "locus",
         "horizon_locus",
-        "Regional multi-FASTA locus aligner, BioNJ tree, --hnex, & ProbCons --consistency MSA",
+        "Regional multi-FASTA locus aligner, BioNJ tree, --hnex, --consistency, & --repair-frameshifts",
     ),
     (
         "eval",

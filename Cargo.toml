@@ -2,6 +2,7 @@
 name = "horizon-aligner"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 authors = ["Richard Burhans <rcb112@psu.edu>"]
 license = "MIT"
 readme = "README.md"

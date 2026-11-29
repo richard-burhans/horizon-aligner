@@ -14,7 +14,6 @@ use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
 mod net;
-use net::net_top_k_partition_with_mode;
 pub use net::{net_top_k_records, net_top_k_records_with_mode};
 
 const KARLIN_MDL_COEFF: f64 = 0.55;
@@ -158,6 +157,8 @@ pub fn lookup_contig<'a, S: std::hash::BuildHasher>(
     None
 }
 
+static COUNTS_ONLY_BITS: std::sync::OnceLock<(f64, f64)> = std::sync::OnceLock::new();
+
 /// Score a PAF record using only its match/length/CIGAR counts (sequence-free mode).
 #[must_use]
 pub fn score_from_counts_only(rec: &PafRecord, threshold_bits: f64) -> ScoreResult {
@@ -233,9 +234,13 @@ pub fn score_from_counts_only(rec: &PafRecord, threshold_bits: f64) -> ScoreResu
         diff_bp = rec.aln_len.saturating_sub(rec.matches);
     }
 
-    let pi = base_probs(0.5);
-    let match_gain = joint_pair_bits(b'A', b'A', pi, pi, IDENTITY_PRIOR);
-    let mismatch_cost = joint_pair_bits(b'A', b'C', pi, pi, IDENTITY_PRIOR);
+    let &(match_gain, mismatch_cost) = COUNTS_ONLY_BITS.get_or_init(|| {
+        let pi = base_probs(0.5);
+        (
+            joint_pair_bits(b'A', b'A', pi, pi, IDENTITY_PRIOR),
+            joint_pair_bits(b'A', b'C', pi, pi, IDENTITY_PRIOR),
+        )
+    });
     #[allow(clippy::cast_precision_loss)]
     let mdl_bits = (eq_bp as f64) * match_gain
         + (diff_bp as f64) * mismatch_cost
@@ -633,52 +638,72 @@ fn flush_paf_batch(
         }
     }
 
-    let scores: Vec<ScoreResult> = batch
-        .par_iter()
-        .map(|rec| {
-            let base_floor = base_floor_for_record(rec);
-            let mut threshold_bits = cfg.min_bits_override.unwrap_or(base_floor);
-            if cfg.min_bits_override.is_none()
-                && cfg.crc_n_cal > 0
-                && let Some(&crc_floor) = crc_cache
-                    .get(rec.qname.as_str())
-                    .and_then(|m| m.get(rec.tname.as_str()))
-            {
-                threshold_bits = threshold_bits.max(crc_floor);
-            }
-            score_paf_record_with_floor(rec, q_map, t_ref, threshold_bits)
-        })
-        .collect();
+    let score_one = |rec: &PafRecord| -> ScoreResult {
+        let base_floor = base_floor_for_record(rec);
+        let mut threshold_bits = cfg.min_bits_override.unwrap_or(base_floor);
+        if cfg.min_bits_override.is_none()
+            && cfg.crc_n_cal > 0
+            && let Some(&crc_floor) = crc_cache
+                .get(rec.qname.as_str())
+                .and_then(|m| m.get(rec.tname.as_str()))
+        {
+            threshold_bits = threshold_bits.max(crc_floor);
+        }
+        score_paf_record_with_floor(rec, q_map, t_ref, threshold_bits)
+    };
 
+    // In sequence-free counts-only mode, each record scores in ~15 ns, so run inline to avoid
+    // Rayon thread-pool dispatch/spin overhead and per-batch Vec<ScoreResult> allocation.
+    if q_map.is_none() && t_ref.is_none() {
+        for rec in batch.drain(..) {
+            let res = score_one(&rec);
+            emit_or_buffer_paf_record(rec, res, cfg, net_buf, out, stats)?;
+        }
+        return Ok(());
+    }
+
+    let scores: Vec<ScoreResult> = batch.par_iter().map(score_one).collect();
     for (rec, res) in batch.drain(..).zip(scores) {
-        let pass_len = rec.aln_len >= cfg.min_aln_len && res.nonrepeat_bp >= cfg.min_nonrepeat_bp;
-        let pass_mdl = res.mdl_bits >= res.threshold_bits;
-        let pass = pass_len && pass_mdl;
+        emit_or_buffer_paf_record(rec, res, cfg, net_buf, out, stats)?;
+    }
+    Ok(())
+}
 
-        if !pass {
-            if pass_len {
-                stats.filtered_mdl += 1;
-            } else {
-                stats.filtered_len += 1;
-            }
-        }
+fn emit_or_buffer_paf_record(
+    rec: PafRecord,
+    res: ScoreResult,
+    cfg: &PafFilterConfig,
+    net_buf: &mut Vec<(PafRecord, ScoreResult)>,
+    out: &mut crate::io_util::TextWriter,
+    stats: &mut PafFilterStats,
+) -> Result<()> {
+    let pass_len = rec.aln_len >= cfg.min_aln_len && res.nonrepeat_bp >= cfg.min_nonrepeat_bp;
+    let pass_mdl = res.mdl_bits >= res.threshold_bits;
+    let pass = pass_len && pass_mdl;
 
-        if cfg.max_occ.is_some() {
-            if pass {
-                net_buf.push((rec, res));
-            } else if cfg.keep_all {
-                rec.write_line_with_mdl(out, res.mdl_bits, 1)?;
-            }
-            continue;
+    if !pass {
+        if pass_len {
+            stats.filtered_mdl += 1;
+        } else {
+            stats.filtered_len += 1;
         }
+    }
 
-        if pass || cfg.keep_all {
-            if pass {
-                stats.kept += 1;
-            }
-            let hb = u8::from(!pass);
-            rec.write_line_with_mdl(out, res.mdl_bits, hb)?;
+    if cfg.max_occ.is_some() {
+        if pass {
+            net_buf.push((rec, res));
+        } else if cfg.keep_all {
+            rec.write_line_with_mdl(out, res.mdl_bits, 1)?;
         }
+        return Ok(());
+    }
+
+    if pass || cfg.keep_all {
+        if pass {
+            stats.kept += 1;
+        }
+        let hb = u8::from(!pass);
+        rec.write_line_with_mdl(out, res.mdl_bits, hb)?;
     }
     Ok(())
 }
@@ -737,7 +762,8 @@ pub fn run_paf_filter(cfg: &PafFilterConfig) -> Result<PafFilterStats> {
     )?;
 
     if let Some(k) = cfg.max_occ {
-        let (netted, dropped) = net_top_k_partition_with_mode(net_buf, k, cfg.net_score);
+        let (netted, dropped) =
+            net::net_top_k_partition_opts(net_buf, k, cfg.net_score, cfg.keep_all);
         stats.kept = netted.len();
         for (rec, res) in netted {
             rec.write_line_with_mdl(&mut out, res.mdl_bits, 0)?;

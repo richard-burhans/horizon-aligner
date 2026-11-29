@@ -122,6 +122,8 @@ pub fn bocpd_gc_profile_into(
     scratch.run_probs.push(1.0);
     scratch.alphas.push(1.0);
     scratch.betas.push(1.0);
+    scratch.last_raw_pred_gc = 0.0;
+    scratch.last_pre_norm_mass = 0.0;
 
     gc_est.clear();
     gc_est.reserve(seq.len());

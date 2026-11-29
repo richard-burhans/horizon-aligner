@@ -260,8 +260,7 @@ pub(crate) fn cmd_qc(args: &[String]) -> Result<()> {
         }
         (n_comp.to_string(), largest.to_string())
     };
-    #[allow(clippy::cast_precision_loss)]
-    let hwm_mb = horizon_aligner::read_vm_hwm_kb().map_or(0.0, |kb| kb as f64 / 1024.0);
+    let hwm_mb = horizon_aligner::read_vm_hwm_mb();
     println!(
         "gfa={gfa_path} dialect={dialect} segments={seg_count} segment_bp={seg_bp} placeholder_segments={placeholder_segs} links={link_count} paths={path_count} walks={walk_count} components={comp_str} largest_component_segs={largest_str} haplotypes={} unresolved_steps={unresolved_steps} elapsed={:.2}s peak_rss_mb={hwm_mb:.1}",
         hap_stats.len(),

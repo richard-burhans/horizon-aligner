@@ -200,39 +200,41 @@ impl RgfaGraph {
     }
 
     /// Incrementally graft a multi-contig query assembly under a single rGFA rank (`self.next_rank`),
-    /// indexing rank-0 reference contigs once for the entire assembly, netting runs 1-to-1, and
-    /// preserving forward rGFA `SN`/`SO` coordinates (using `-` links for reverse-strand SVs).
+    /// returning any indexing or alignment error rather than silently dropping failed contigs.
+    ///
+    /// # Errors
+    /// Returns an error if contig indexing or pairwise contig alignment fails.
     #[allow(clippy::too_many_lines)]
-    pub fn graft_assembly_contigs(&mut self, query_contigs: &[(&str, &[u8])]) -> usize {
+    pub fn try_graft_assembly_contigs(&mut self, query_contigs: &[(&str, &[u8])]) -> Result<usize> {
         if query_contigs.is_empty() {
-            return 0;
+            return Ok(0);
         }
         let skip_soft = self.skip_softmasked;
         let ref_contigs = self.rank0_contigs();
         let ref_indexed: Vec<(String, ContigIndex)> = ref_contigs
             .into_par_iter()
-            .filter_map(|(name, seq)| {
+            .map(|(name, seq)| {
                 prepare_contig_index_owned(seq, skip_soft)
-                    .ok()
                     .map(|idx| (name, idx))
+                    .map_err(anyhow::Error::from)
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         if ref_indexed.is_empty() {
             self.next_rank = self.next_rank.saturating_add(1);
-            return 0;
+            return Ok(0);
         }
         let q_indexed: Vec<(String, ContigIndex)> = query_contigs
             .par_iter()
             .filter(|(_, s)| !s.is_empty())
-            .filter_map(|&(name, seq)| {
+            .map(|&(name, seq)| {
                 prepare_contig_index_owned(seq.to_vec(), skip_soft)
-                    .ok()
                     .map(|idx| (name.to_owned(), idx))
+                    .map_err(anyhow::Error::from)
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         if q_indexed.is_empty() {
             self.next_rank = self.next_rank.saturating_add(1);
-            return 0;
+            return Ok(0);
         }
 
         let pair_jobs: Vec<(usize, usize)> = if ref_indexed.len() > 1 && q_indexed.len() > 1 {
@@ -268,18 +270,23 @@ impl RgfaGraph {
         };
         let aligned_pairs: Vec<(usize, usize, Vec<AlignedRun>)> = pair_jobs
             .par_iter()
-            .filter_map(|&(qi, ri)| {
-                let r_idx = &ref_indexed[ri].1;
-                let q_idx = &q_indexed[qi].1;
-                let aln = align_contig_pair_runs(r_idx, q_idx, &cfg).ok()?;
-                let mut runs =
-                    net_one_to_one_runs_scored(&aln.aligned_runs, r_idx.seq(), q_idx.seq());
-                if runs.len() < 2 {
-                    return None;
-                }
-                runs.sort_by_key(|r| r.x_start);
-                Some((qi, ri, runs))
-            })
+            .map(
+                |&(qi, ri)| -> Result<Option<(usize, usize, Vec<AlignedRun>)>> {
+                    let r_idx = &ref_indexed[ri].1;
+                    let q_idx = &q_indexed[qi].1;
+                    let aln = align_contig_pair_runs(r_idx, q_idx, &cfg)?;
+                    let mut runs =
+                        net_one_to_one_runs_scored(&aln.aligned_runs, r_idx.seq(), q_idx.seq());
+                    if runs.len() < 2 {
+                        return Ok(None);
+                    }
+                    runs.sort_by_key(|r| r.x_start);
+                    Ok(Some((qi, ri, runs)))
+                },
+            )
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
             .collect();
 
         let existing_other_rank_names: HashSet<String> = self
@@ -300,103 +307,108 @@ impl RgfaGraph {
             let (ref_name, r_idx) = &ref_indexed[ri];
             let query_seq = q_idx.seq();
             let ref_seq = r_idx.seq();
-            {
-                for pair in runs.windows(2) {
-                    let prev = pair[0];
-                    let cur = pair[1];
-                    if prev.is_rc != cur.is_rc {
-                        continue;
-                    }
-                    let prev_ref_end = prev.x_start + prev.len;
-                    let mut cur_ref_start = cur.x_start;
-                    let mut ref_trim = 0usize;
-                    if cur_ref_start < prev_ref_end {
-                        let ov = prev_ref_end - cur_ref_start;
-                        if ov >= cur.len || ov > 64 {
-                            continue;
-                        }
-                        cur_ref_start = prev_ref_end;
-                        ref_trim = ov;
-                    }
-
-                    // Extract forward query interval [q_start, q_end) per rGFA spec.
-                    let (q_start, q_end, sv_fwd) = if prev.is_rc {
-                        // On reverse strand, y decreases as x increases; ref_trim shifts cur_q_hi down.
-                        let prev_q_lo = prev.y_start.saturating_add(1).saturating_sub(prev.len);
-                        let mut cur_q_hi = cur.y_start.saturating_add(1).saturating_sub(ref_trim);
-                        if prev_q_lo < cur_q_hi {
-                            let ov = cur_q_hi - prev_q_lo;
-                            if ov >= cur.len.saturating_sub(ref_trim) || ov > 64 {
-                                continue;
-                            }
-                            cur_q_hi = prev_q_lo;
-                            cur_ref_start = cur_ref_start.saturating_add(ov).min(ref_seq.len());
-                        }
-                        if prev_q_lo > query_seq.len() {
-                            continue;
-                        }
-                        (cur_q_hi, prev_q_lo, false)
-                    } else {
-                        let prev_q_end = prev.y_start + prev.len;
-                        let mut cur_q_start = cur.y_start.saturating_add(ref_trim);
-                        if cur_q_start < prev_q_end {
-                            let ov = prev_q_end - cur_q_start;
-                            if ov >= cur.len.saturating_sub(ref_trim) || ov > 64 {
-                                continue;
-                            }
-                            cur_q_start = prev_q_end;
-                            cur_ref_start = cur_ref_start.saturating_add(ov).min(ref_seq.len());
-                        }
-                        if cur_q_start > query_seq.len() {
-                            continue;
-                        }
-                        (prev_q_end, cur_q_start, true)
-                    };
-
-                    let ref_gap = cur_ref_start.saturating_sub(prev_ref_end);
-                    let q_gap = q_end.saturating_sub(q_start);
-                    if (ref_gap < self.min_sv_bp && q_gap < self.min_sv_bp)
-                        || ref_gap > max_sv
-                        || q_gap > max_sv
-                    {
-                        continue;
-                    }
-
-                    // Split rank-0 reference backbone at both SV breakpoints.
-                    self.split_rank0_at(ref_name, prev_ref_end);
-                    self.split_rank0_at(ref_name, cur_ref_start);
-
-                    let (Some(left_id), Some(right_id)) = (
-                        self.rank0_ending_at(ref_name, prev_ref_end),
-                        self.rank0_starting_at(ref_name, cur_ref_start),
-                    ) else {
-                        continue;
-                    };
-
-                    if q_gap >= self.min_sv_bp {
-                        let sv_id = self.alloc_seg_id();
-                        // Always store forward query_seq[q_start..q_end] to match SN/SO per rGFA spec.
-                        self.segments.push(RgfaSegment {
-                            id: sv_id.clone(),
-                            seq: query_seq[q_start..q_end].to_vec(),
-                            origin_name: query_origin.clone(),
-                            origin_offset: q_start,
-                            rank,
-                        });
-                        self.add_link_dedup(&left_id, true, &sv_id, sv_fwd);
-                        self.add_link_dedup(&sv_id, sv_fwd, &right_id, true);
-                    } else {
-                        // Pure deletion >= min_sv_bp: direct bypass edge across deleted ref interval.
-                        self.add_link_dedup(&left_id, true, &right_id, true);
-                    }
-                    sv_grafted += 1;
+            for pair in runs.windows(2) {
+                let prev = pair[0];
+                let cur = pair[1];
+                if prev.is_rc != cur.is_rc {
+                    continue;
                 }
-                sv_grafted += self.graft_inversion_spans(ref_name, &runs, max_sv);
+                let prev_ref_end = prev.x_start + prev.len;
+                let mut cur_ref_start = cur.x_start;
+                let mut ref_trim = 0usize;
+                if cur_ref_start < prev_ref_end {
+                    let ov = prev_ref_end - cur_ref_start;
+                    if ov >= cur.len || ov > 64 {
+                        continue;
+                    }
+                    cur_ref_start = prev_ref_end;
+                    ref_trim = ov;
+                }
+
+                // Extract forward query interval [q_start, q_end) per rGFA spec.
+                let (q_start, q_end, sv_fwd) = if prev.is_rc {
+                    // On reverse strand, y decreases as x increases; ref_trim shifts cur_q_hi down.
+                    let prev_q_lo = prev.y_start.saturating_add(1).saturating_sub(prev.len);
+                    let mut cur_q_hi = cur.y_start.saturating_add(1).saturating_sub(ref_trim);
+                    if prev_q_lo < cur_q_hi {
+                        let ov = cur_q_hi - prev_q_lo;
+                        if ov >= cur.len.saturating_sub(ref_trim) || ov > 64 {
+                            continue;
+                        }
+                        cur_q_hi = prev_q_lo;
+                        cur_ref_start = cur_ref_start.saturating_add(ov).min(ref_seq.len());
+                    }
+                    if prev_q_lo > query_seq.len() {
+                        continue;
+                    }
+                    (cur_q_hi, prev_q_lo, false)
+                } else {
+                    let prev_q_end = prev.y_start + prev.len;
+                    let mut cur_q_start = cur.y_start.saturating_add(ref_trim);
+                    if cur_q_start < prev_q_end {
+                        let ov = prev_q_end - cur_q_start;
+                        if ov >= cur.len.saturating_sub(ref_trim) || ov > 64 {
+                            continue;
+                        }
+                        cur_q_start = prev_q_end;
+                        cur_ref_start = cur_ref_start.saturating_add(ov).min(ref_seq.len());
+                    }
+                    if cur_q_start > query_seq.len() {
+                        continue;
+                    }
+                    (prev_q_end, cur_q_start, true)
+                };
+
+                let ref_gap = cur_ref_start.saturating_sub(prev_ref_end);
+                let q_gap = q_end.saturating_sub(q_start);
+                if (ref_gap < self.min_sv_bp && q_gap < self.min_sv_bp)
+                    || ref_gap > max_sv
+                    || q_gap > max_sv
+                {
+                    continue;
+                }
+
+                // Split rank-0 reference backbone at both SV breakpoints.
+                self.split_rank0_at(ref_name, prev_ref_end);
+                self.split_rank0_at(ref_name, cur_ref_start);
+
+                let (Some(left_id), Some(right_id)) = (
+                    self.rank0_ending_at(ref_name, prev_ref_end),
+                    self.rank0_starting_at(ref_name, cur_ref_start),
+                ) else {
+                    continue;
+                };
+
+                if q_gap >= self.min_sv_bp {
+                    let sv_id = self.alloc_seg_id();
+                    // Always store forward query_seq[q_start..q_end] to match SN/SO per rGFA spec.
+                    self.segments.push(RgfaSegment {
+                        id: sv_id.clone(),
+                        seq: query_seq[q_start..q_end].to_vec(),
+                        origin_name: query_origin.clone(),
+                        origin_offset: q_start,
+                        rank,
+                    });
+                    self.add_link_dedup(&left_id, true, &sv_id, sv_fwd);
+                    self.add_link_dedup(&sv_id, sv_fwd, &right_id, true);
+                } else {
+                    // Pure deletion >= min_sv_bp: direct bypass edge across deleted ref interval.
+                    self.add_link_dedup(&left_id, true, &right_id, true);
+                }
+                sv_grafted += 1;
             }
+            sv_grafted += self.graft_inversion_spans(ref_name, &runs, max_sv);
         }
 
         self.next_rank = self.next_rank.saturating_add(1);
-        sv_grafted
+        Ok(sv_grafted)
+    }
+
+    /// Incrementally graft a multi-contig query assembly under a single rGFA rank (`self.next_rank`),
+    /// indexing rank-0 reference contigs once for the entire assembly, netting runs 1-to-1, and
+    /// preserving forward rGFA `SN`/`SO` coordinates (using `-` links for reverse-strand SVs).
+    pub fn graft_assembly_contigs(&mut self, query_contigs: &[(&str, &[u8])]) -> usize {
+        self.try_graft_assembly_contigs(query_contigs).unwrap_or(0)
     }
 
     /// Detect balanced strand-flip inversion spans bracketed by opposite-strand flanking runs and
@@ -411,25 +423,25 @@ impl RgfaGraph {
             return 0;
         }
         // Group consecutive same-strand runs (ignoring tiny < min_sv_bp repeat noise blips) into
-        // maximal strand blocks tracking both reference `(x_start, x_end)` and query `(y_min, y_max)`.
+        // maximal strand blocks tracking both reference `(x_start, x_end)` and forward query `(y_min, y_max)`.
         let mut blocks: Vec<(usize, usize, usize, usize, bool)> = Vec::new();
         for r in runs {
             if r.len < self.min_sv_bp {
                 continue;
             }
             let r_end = r.x_start.saturating_add(r.len);
-            let y_end = r.y_start.saturating_add(r.len);
+            let (y_lo, y_hi) = r.y_fwd_interval();
             if let Some(last) = blocks.last_mut()
                 && last.4 == r.is_rc
                 && r.x_start <= last.1.saturating_add(max_sv)
-                && r.y_start <= last.3.saturating_add(max_sv)
-                && y_end.saturating_add(max_sv) >= last.2
+                && y_lo <= last.3.saturating_add(max_sv)
+                && y_hi.saturating_add(max_sv) >= last.2
             {
                 last.1 = last.1.max(r_end);
-                last.2 = last.2.min(r.y_start);
-                last.3 = last.3.max(y_end);
+                last.2 = last.2.min(y_lo);
+                last.3 = last.3.max(y_hi);
             } else {
-                blocks.push((r.x_start, r_end, r.y_start, y_end, r.is_rc));
+                blocks.push((r.x_start, r_end, y_lo, y_hi, r.is_rc));
             }
         }
 
@@ -858,32 +870,25 @@ mod tests {
         }
     }
 
+    fn mk_run(x_start: usize, y_start: usize, len: usize, is_rc: bool) -> AlignedRun {
+        AlignedRun {
+            x_start,
+            y_start,
+            len,
+            is_rc,
+        }
+    }
+
     #[test]
     fn rgfa_inversion_rejects_distant_translocated_rc_block_and_ignores_micro_noise_blip() {
         let ref_seq = synth_dna(0xBEEF_4242, 4_000);
         let mut g = RgfaGraph::from_reference(&[("chr1", &ref_seq)], 50);
 
-        // Case 1: Distant translocated RC block (query y_start=300_000 vs flanking y=0..1000 and 1800..2800)
-        // must NOT be grafted as a local balanced inversion.
+        // Case 1: Distant translocated RC block (y_start=300_000) must NOT graft as local inversion.
         let distant_runs = vec![
-            AlignedRun {
-                x_start: 0,
-                y_start: 0,
-                len: 1_000,
-                is_rc: false,
-            },
-            AlignedRun {
-                x_start: 1_000,
-                y_start: 300_000,
-                len: 800,
-                is_rc: true,
-            },
-            AlignedRun {
-                x_start: 1_800,
-                y_start: 1_800,
-                len: 1_000,
-                is_rc: false,
-            },
+            mk_run(0, 0, 1_000, false),
+            mk_run(1_000, 300_000, 800, true),
+            mk_run(1_800, 1_800, 1_000, false),
         ];
         assert_eq!(
             g.graft_inversion_spans("chr1", &distant_runs, 100_000),
@@ -891,44 +896,44 @@ mod tests {
             "distant translocated RC block (y=300_000) must not be grafted as local inversion"
         );
 
-        // Case 2: Local 800 bp inversion split by a tiny 15 bp forward noise blip MUST merge into
-        // exactly 1 balanced inversion instead of fracturing into 2 fragments.
+        // Case 2: Local 800 bp inversion split by a tiny 15 bp forward noise blip MUST merge into 1.
         let noisy_inv_runs = vec![
-            AlignedRun {
-                x_start: 0,
-                y_start: 0,
-                len: 1_000,
-                is_rc: false,
-            },
-            AlignedRun {
-                x_start: 1_000,
-                y_start: 1_400,
-                len: 390,
-                is_rc: true,
-            },
-            AlignedRun {
-                x_start: 1_395,
-                y_start: 1_395,
-                len: 15,
-                is_rc: false,
-            },
-            AlignedRun {
-                x_start: 1_410,
-                y_start: 1_000,
-                len: 390,
-                is_rc: true,
-            },
-            AlignedRun {
-                x_start: 1_800,
-                y_start: 1_800,
-                len: 1_000,
-                is_rc: false,
-            },
+            mk_run(0, 0, 1_000, false),
+            mk_run(1_000, 1_400, 390, true),
+            mk_run(1_395, 1_395, 15, false),
+            mk_run(1_410, 1_000, 390, true),
+            mk_run(1_800, 1_800, 1_000, false),
         ];
         assert_eq!(
             g.graft_inversion_spans("chr1", &noisy_inv_runs, 100_000),
             1,
             "tiny 15 bp noise blip inside an 800 bp inversion must coalesce into 1 inversion"
+        );
+    }
+
+    #[test]
+    fn rgfa_inversion_exact_rc_coords_with_tight_max_sv() {
+        let mut g2 = RgfaGraph::from_reference(&[("chr1", &vec![b'A'; 5_000])], 50);
+        let rc_maj_runs = vec![
+            mk_run(0, 4_499, 2_000, true),
+            mk_run(2_000, 2_000, 500, false),
+            mk_run(2_500, 1_999, 2_000, true),
+        ];
+        assert_eq!(
+            g2.graft_inversion_spans("chr1", &rc_maj_runs, 500),
+            1,
+            "reverse-majority contig inversion with flanking arm > max_sv must graft"
+        );
+        let mut g3 = RgfaGraph::from_reference(&[("chr1", &vec![b'A'; 5_000])], 50);
+        let fwd_maj_runs = vec![
+            mk_run(0, 0, 2_000, false),
+            mk_run(2_000, 2_499, 500, true),
+            mk_run(2_500, 2_500, 2_000, false),
+        ];
+        assert_eq!(
+            g3.graft_inversion_spans("chr1", &fwd_maj_runs, 500),
+            1,
+            "forward-majority contig inversion with tight max_sv == inv_len must graft"
         );
     }
 }

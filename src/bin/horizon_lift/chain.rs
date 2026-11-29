@@ -7,9 +7,10 @@
 use crate::features::InputFeature;
 use crate::lift::{LiftSummary, flip_strand};
 use anyhow::{Context, Result};
-use horizon_aligner::{UcscChain, parse_ucsc_chains};
+use horizon_aligner::{UcscChain, parse_ucsc_chains_reader};
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
-use std::io::{Read as _, Write};
+use std::io::Write;
 use std::path::Path;
 
 pub(crate) struct ChainLiftConfig<'a> {
@@ -21,30 +22,99 @@ pub(crate) struct ChainLiftConfig<'a> {
 }
 
 #[derive(Debug, Clone)]
-struct MappedPiece {
-    chrom: String,
+struct MappedPiece<'a> {
+    chrom: &'a str,
     start: usize,
     end: usize,
     strand: char,
     mapped_bp: usize,
 }
 
-fn lift_feature_on_chain(
+/// Static augmented interval tree over chains sorted by target start `(t_start, t_end)`.
+///
+/// Answers target overlap queries `[q_start, q_end)` in `O(log C + k)` time.
+struct ChainIntervalTree<'a> {
+    chains: Vec<&'a UcscChain>,
+    max_end: Vec<usize>,
+}
+
+impl<'a> ChainIntervalTree<'a> {
+    fn build(mut chains: Vec<&'a UcscChain>) -> Self {
+        chains.sort_unstable_by_key(|c| (c.t_start, c.t_end, c.id));
+        let mut max_end = vec![0usize; chains.len()];
+        Self::init_max_end(&chains, &mut max_end, 0, chains.len());
+        Self { chains, max_end }
+    }
+
+    fn init_max_end(
+        chains: &[&'a UcscChain],
+        max_end: &mut [usize],
+        lo: usize,
+        hi: usize,
+    ) -> usize {
+        if lo >= hi {
+            return 0;
+        }
+        let mid = lo + (hi - lo) / 2;
+        let l_max = Self::init_max_end(chains, max_end, lo, mid);
+        let r_max = Self::init_max_end(chains, max_end, mid + 1, hi);
+        let m = chains[mid].t_end.max(l_max).max(r_max);
+        max_end[mid] = m;
+        m
+    }
+
+    fn query_overlapping(&self, q_start: usize, q_end: usize, out: &mut Vec<&'a UcscChain>) {
+        out.clear();
+        self.query_rec(0, self.chains.len(), q_start, q_end, out);
+    }
+
+    fn query_rec(
+        &self,
+        lo: usize,
+        hi: usize,
+        q_start: usize,
+        q_end: usize,
+        out: &mut Vec<&'a UcscChain>,
+    ) {
+        if lo >= hi {
+            return;
+        }
+        let mid = lo + (hi - lo) / 2;
+        if self.max_end[mid] <= q_start {
+            return;
+        }
+        if lo < mid {
+            self.query_rec(lo, mid, q_start, q_end, out);
+        }
+        let ch = self.chains[mid];
+        if ch.t_start < q_end {
+            if ch.t_end > q_start {
+                out.push(ch);
+            }
+            if mid + 1 < hi {
+                self.query_rec(mid + 1, hi, q_start, q_end, out);
+            }
+        }
+    }
+}
+
+fn lift_feature_on_chain<'a>(
     feat: &InputFeature,
-    ch: &UcscChain,
+    ch: &'a UcscChain,
     bridge_bp: usize,
-) -> (Vec<MappedPiece>, usize) {
-    let mut raw_spans: Vec<(usize, usize, usize)> = Vec::new();
+    raw_spans: &mut Vec<(usize, usize, usize)>,
+) -> (Vec<MappedPiece<'a>>, usize) {
+    raw_spans.clear();
     let mut total_mapped = 0usize;
 
-    for blk in &ch.blocks {
-        let b_end = blk.t_start + blk.size;
-        if b_end <= feat.start {
-            continue;
-        }
+    let start_idx = ch
+        .blocks
+        .partition_point(|blk| blk.t_start + blk.size <= feat.start);
+    for blk in &ch.blocks[start_idx..] {
         if blk.t_start >= feat.end {
             break;
         }
+        let b_end = blk.t_start + blk.size;
         let s = blk.t_start.max(feat.start);
         let e = b_end.min(feat.end);
         if e <= s {
@@ -62,15 +132,19 @@ fn lift_feature_on_chain(
     if raw_spans.is_empty() {
         return (Vec::new(), 0);
     }
-    raw_spans.sort_unstable_by_key(|&(s, e, _)| (s, e));
+    // Valid chain blocks have strictly increasing `q_start`: on '+' they are already sorted by
+    // forward `q_lo`, and on '-' they are strictly decreasing so `reverse()` sorts them in O(m).
+    if ch.q_strand == '-' {
+        raw_spans.reverse();
+    }
     let out_strand = if ch.q_strand == '-' {
         flip_strand(feat.strand)
     } else {
         feat.strand
     };
 
-    let mut pieces: Vec<MappedPiece> = Vec::with_capacity(raw_spans.len());
-    for (s, e, bp) in raw_spans {
+    let mut pieces: Vec<MappedPiece<'a>> = Vec::with_capacity(raw_spans.len());
+    for &(s, e, bp) in raw_spans.iter() {
         if let Some(last) = pieces.last_mut()
             && s <= last.end.saturating_add(bridge_bp)
         {
@@ -79,7 +153,7 @@ fn lift_feature_on_chain(
             continue;
         }
         pieces.push(MappedPiece {
-            chrom: ch.q_name.clone(),
+            chrom: ch.q_name.as_str(),
             start: s,
             end: e,
             strand: out_strand,
@@ -93,7 +167,7 @@ fn write_lifted_pieces<W: Write>(
     feat: &InputFeature,
     total_bp: usize,
     mapped_bp: usize,
-    pieces: &[MappedPiece],
+    pieces: &[MappedPiece<'_>],
     summary: &mut LiftSummary,
     out: &mut W,
 ) -> std::io::Result<()> {
@@ -109,28 +183,45 @@ fn write_lifted_pieces<W: Write>(
         summary.lifted_split += 1;
     }
     for (idx, p) in pieces.iter().enumerate() {
-        let status = if pieces.len() > 1 {
-            format!("SPLIT_{}/{}", idx + 1, pieces.len())
-        } else if mapped_bp == total_bp {
-            "EXACT".to_string()
+        if pieces.len() > 1 {
+            writeln!(
+                out,
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}:{}-{}\t{:.4}\tSPLIT_{}/{}",
+                p.chrom,
+                p.start,
+                p.end,
+                feat.name,
+                feat.score,
+                p.strand,
+                feat.chrom,
+                feat.start,
+                feat.end,
+                frac,
+                idx + 1,
+                pieces.len(),
+            )?;
         } else {
-            "PARTIAL".to_string()
-        };
-        writeln!(
-            out,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}:{}-{}\t{:.4}\t{}",
-            p.chrom,
-            p.start,
-            p.end,
-            feat.name,
-            feat.score,
-            p.strand,
-            feat.chrom,
-            feat.start,
-            feat.end,
-            frac,
-            status,
-        )?;
+            let status = if mapped_bp == total_bp {
+                "EXACT"
+            } else {
+                "PARTIAL"
+            };
+            writeln!(
+                out,
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}:{}-{}\t{:.4}\t{}",
+                p.chrom,
+                p.start,
+                p.end,
+                feat.name,
+                feat.score,
+                p.strand,
+                feat.chrom,
+                feat.start,
+                feat.end,
+                frac,
+                status,
+            )?;
+        }
     }
     Ok(())
 }
@@ -140,39 +231,43 @@ pub(crate) fn run_chain_lift<W: Write, U: Write>(
     out: &mut W,
     mut unmapped_out: Option<&mut U>,
 ) -> Result<LiftSummary> {
-    let mut reader = horizon_aligner::io_util::open_text_reader(cfg.chain_path)
+    let reader = horizon_aligner::io_util::open_text_reader(cfg.chain_path)
         .with_context(|| format!("opening UCSC chain '{}'", cfg.chain_path.display()))?;
-    let mut text = String::new();
-    reader.read_to_string(&mut text)?;
-    let chains = parse_ucsc_chains(&text)?;
+    let chains = parse_ucsc_chains_reader(reader)?;
 
-    let mut by_target: HashMap<&str, Vec<&UcscChain>> = HashMap::new();
+    let mut raw_by_target: HashMap<&str, Vec<&UcscChain>> = HashMap::new();
     for ch in &chains {
         if !cfg.to_chroms.is_empty() && !cfg.to_chroms.contains(&ch.q_name) {
             continue;
         }
-        by_target.entry(ch.t_name.as_str()).or_default().push(ch);
+        raw_by_target
+            .entry(ch.t_name.as_str())
+            .or_default()
+            .push(ch);
     }
-    for list in by_target.values_mut() {
-        list.sort_unstable_by(|a, b| b.score.cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
-    }
+    let by_target: HashMap<&str, ChainIntervalTree<'_>> = raw_by_target
+        .into_iter()
+        .map(|(chrom, list)| (chrom, ChainIntervalTree::build(list)))
+        .collect();
 
     let mut summary = LiftSummary::default();
+    let mut cands: Vec<&UcscChain> = Vec::new();
+    let mut raw_spans: Vec<(usize, usize, usize)> = Vec::new();
+
     for feat in cfg.features {
         let total_bp = feat.end.saturating_sub(feat.start);
         if total_bp == 0 {
             summary.unmapped += 1;
             continue;
         }
-        let mut best: Option<(usize, i64, Vec<MappedPiece>)> = None;
+        let mut best: Option<(usize, i64, u64, Vec<MappedPiece<'_>>)> = None;
         let mut best_failed_frac = 0.0_f64;
 
-        if let Some(cands) = by_target.get(feat.chrom.as_str()) {
-            for &ch in cands {
-                if ch.t_end <= feat.start || ch.t_start >= feat.end {
-                    continue;
-                }
-                let (pieces, mapped_bp) = lift_feature_on_chain(feat, ch, cfg.bridge_bp);
+        if let Some(tree) = by_target.get(feat.chrom.as_str()) {
+            tree.query_overlapping(feat.start, feat.end, &mut cands);
+            for &ch in &cands {
+                let (pieces, mapped_bp) =
+                    lift_feature_on_chain(feat, ch, cfg.bridge_bp, &mut raw_spans);
                 if pieces.is_empty() {
                     continue;
                 }
@@ -184,17 +279,18 @@ pub(crate) fn run_chain_lift<W: Write, U: Write>(
                 }
                 let replace = match best {
                     None => true,
-                    Some((prev_bp, prev_score, _)) => {
-                        mapped_bp > prev_bp || (mapped_bp == prev_bp && ch.score > prev_score)
+                    Some((prev_bp, prev_score, prev_id, _)) => {
+                        (mapped_bp, ch.score, Reverse(ch.id))
+                            > (prev_bp, prev_score, Reverse(prev_id))
                     }
                 };
                 if replace {
-                    best = Some((mapped_bp, ch.score, pieces));
+                    best = Some((mapped_bp, ch.score, ch.id, pieces));
                 }
             }
         }
 
-        if let Some((mapped_bp, _score, pieces)) = best {
+        if let Some((mapped_bp, _score, _id, pieces)) = best {
             write_lifted_pieces(feat, total_bp, mapped_bp, &pieces, &mut summary, out)?;
         } else {
             summary.unmapped += 1;

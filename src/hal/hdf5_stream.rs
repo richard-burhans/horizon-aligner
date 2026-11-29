@@ -8,6 +8,7 @@ use super::hdf5_dataset::{FilterSummary, Hdf5Chunk, parse_dataspace_dims, parse_
 use super::hdf5_read::{iter_v1_header_messages_seek, read_at, read_at_into, read_u64_le};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Seek};
+use std::sync::Arc;
 
 /// Safety limit on a single decompressed HDF5 chunk (64 MiB), while allowing arbitrary multi-GiB
 /// logical datasets to be queried via chunk-slice reads.
@@ -19,6 +20,8 @@ pub const DEFAULT_CHUNK_CACHE_CAP: usize = 64;
 const MAX_DATASET_CACHE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum number of raw HDF5 chunk B-tree nodes cached per dataset reader.
 const MAX_BTREE_NODE_CACHE: usize = 512;
+/// Hard byte cap for raw HDF5 chunk B-tree node cache per dataset reader (16 MiB).
+const MAX_BTREE_NODE_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Read a variable-length string object from an HDF5 Global Heap collection (`GCOL`).
 fn read_gcol_object<R: Read + Seek>(
@@ -181,6 +184,30 @@ pub fn read_hdf5_v0_attr_string_seek<R: Read + Seek>(
     }
 }
 
+/// Bounded raw B-tree node cache enforcing both node-count and total-byte ceilings.
+#[derive(Default)]
+struct BtreeNodeCache {
+    nodes: HashMap<u64, Arc<[u8]>>,
+    bytes: usize,
+}
+
+impl BtreeNodeCache {
+    #[inline]
+    fn get(&self, addr: u64) -> Option<Arc<[u8]>> {
+        self.nodes.get(&addr).map(Arc::clone)
+    }
+
+    fn insert_if_room(&mut self, addr: u64, buf: Arc<[u8]>) {
+        if self.nodes.len() < MAX_BTREE_NODE_CACHE
+            && self.bytes.saturating_add(buf.len()) <= MAX_BTREE_NODE_CACHE_BYTES
+            && !self.nodes.contains_key(&addr)
+        {
+            self.bytes = self.bytes.saturating_add(buf.len());
+            self.nodes.insert(addr, buf);
+        }
+    }
+}
+
 enum DatasetStorage {
     Empty,
     Contiguous {
@@ -198,8 +225,8 @@ enum DatasetStorage {
         cache_bytes: usize,
         /// True LRU cache keyed by chunk's `offset_elem` (bounded RAM).
         cache: VecDeque<(u64, Vec<u8>)>,
-        /// Cached raw B-tree nodes `(24-byte header + body)` keyed by file address.
-        btree_nodes: HashMap<u64, Vec<u8>>,
+        /// Bounded cache of validated raw B-tree nodes `(24-byte header + body)`.
+        btree_cache: BtreeNodeCache,
         /// Reusable temporary buffers for chunk reading & zlib decompression.
         raw_tmp: Vec<u8>,
         dec_tmp: Vec<u8>,
@@ -238,7 +265,7 @@ fn query_chunk_btree_range<R: Read + Seek>(
     parent_level: Option<u8>,
     depth: usize,
     budget: &mut RangeQueryBudget,
-    btree_nodes: &mut HashMap<u64, Vec<u8>>,
+    btree_cache: &mut BtreeNodeCache,
     out: &mut Vec<Hdf5Chunk>,
 ) -> std::io::Result<()> {
     if depth > 64 {
@@ -269,9 +296,9 @@ fn query_chunk_btree_range<R: Read + Seek>(
     let key_bytes = 8usize.saturating_add(ndim.saturating_mul(8));
     let rec_bytes = key_bytes.saturating_add(8);
 
-    // Load full node `(24-byte header + body)` from cache or disk once.
-    let node_buf: Vec<u8> = if let Some(cached) = btree_nodes.get(&node_addr) {
-        cached.clone()
+    // Load full validated node `(24-byte header + body)` from cache or disk once.
+    let node_buf: Arc<[u8]> = if let Some(cached) = btree_cache.get(node_addr) {
+        cached
     } else {
         let hdr = read_at(r, node_addr, 24)?;
         if hdr.len() < 24 || &hdr[0..4] != b"TREE" || hdr[4] != 1 {
@@ -281,6 +308,14 @@ fn query_chunk_btree_range<R: Read + Seek>(
             ));
         }
         let node_level = hdr[5];
+        if let Some(p_lvl) = parent_level
+            && node_level >= p_lvl
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HDF5 chunk B-tree level failed to strictly decrease",
+            ));
+        }
         let n_entries = usize::from(u16::from_le_bytes([hdr[6], hdr[7]]));
         let extra = if node_level > 0 { key_bytes } else { 0 };
         let read_len = n_entries
@@ -299,12 +334,17 @@ fn query_chunk_btree_range<R: Read + Seek>(
                 std::io::Error::new(std::io::ErrorKind::InvalidData, "B-tree offset overflow")
             })?;
             let body = read_at(r, body_off, read_len)?;
+            if body.len() < read_len {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated HDF5 chunk B-tree node body",
+                ));
+            }
             full.extend_from_slice(&body);
         }
-        if btree_nodes.len() < MAX_BTREE_NODE_CACHE {
-            btree_nodes.insert(node_addr, full.clone());
-        }
-        full
+        let arc: Arc<[u8]> = Arc::from(full);
+        btree_cache.insert_if_room(node_addr, Arc::clone(&arc));
+        arc
     };
 
     if node_buf.len() < 24 || &node_buf[0..4] != b"TREE" || node_buf[4] != 1 {
@@ -409,7 +449,7 @@ fn query_chunk_btree_range<R: Read + Seek>(
                 Some(node_level),
                 depth + 1,
                 budget,
-                btree_nodes,
+                btree_cache,
                 out,
             )?;
         }
@@ -535,7 +575,7 @@ impl Hdf5DatasetReader {
                 cache_cap: cap,
                 cache_bytes: 0,
                 cache: VecDeque::with_capacity(cap.min(64)),
-                btree_nodes: HashMap::new(),
+                btree_cache: BtreeNodeCache::default(),
                 raw_tmp: Vec::new(),
                 dec_tmp: Vec::new(),
             },
@@ -676,7 +716,7 @@ impl Hdf5DatasetReader {
                 cache_cap,
                 cache_bytes,
                 cache,
-                btree_nodes,
+                btree_cache,
                 raw_tmp,
                 dec_tmp,
             } => {
@@ -736,7 +776,7 @@ impl Hdf5DatasetReader {
                     None,
                     0,
                     &mut budget,
-                    btree_nodes,
+                    btree_cache,
                     &mut matching_chunks,
                 )?;
                 let mut decompressed_budget: u64 = 0;

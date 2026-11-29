@@ -61,6 +61,7 @@ pub struct StreamingHalFile<R: Read + Seek> {
     pub(super) name_to_idx: HashMap<String, usize>,
     chunk_cache_cap: usize,
     seg_scratch: Vec<u8>,
+    pub(super) last_path: Option<(usize, usize, Vec<TreeStep>)>,
 }
 
 impl StreamingHalFile<BufReader<std::fs::File>> {
@@ -144,6 +145,7 @@ impl<R: Read + Seek> StreamingHalFile<R> {
             name_to_idx,
             chunk_cache_cap: DEFAULT_CHUNK_CACHE_CAP,
             seg_scratch: Vec::with_capacity(256),
+            last_path: None,
         })
     }
 
@@ -442,20 +444,21 @@ impl<R: Read + Seek> StreamingHalFile<R> {
             }
             if pos >= h_end {
                 // Gallop forward (1, 2, 4, 8, 16, ...) to bracket local fragments in the same chunk.
-                let mut prev = hint + 1;
+                let mut prev = hint.saturating_add(1);
                 let mut step = 1u64;
                 let mut found_bound = None;
                 while prev < seq_hi && step <= 64 {
-                    let probe = (hint + step).min(seq_hi - 1);
+                    let probe = hint.saturating_add(step).min(seq_hi - 1);
                     let Some(pseg) = self.read_top_segment(genome_idx, probe)? else {
                         break;
                     };
+                    let next_after_probe = probe.saturating_add(1);
                     if pseg.start.saturating_add(pseg.length) > pos {
-                        found_bound = Some((prev, probe + 1));
+                        found_bound = Some((prev, next_after_probe));
                         break;
                     }
-                    prev = probe + 1;
-                    if probe + 1 >= seq_hi {
+                    prev = next_after_probe;
+                    if next_after_probe >= seq_hi {
                         break;
                     }
                     step <<= 1;
@@ -509,20 +512,21 @@ impl<R: Read + Seek> StreamingHalFile<R> {
                 return Ok(hint);
             }
             if pos >= h_end {
-                let mut prev = hint + 1;
+                let mut prev = hint.saturating_add(1);
                 let mut step = 1u64;
                 let mut found_bound = None;
                 while prev < seq_hi && step <= 64 {
-                    let probe = (hint + step).min(seq_hi - 1);
+                    let probe = hint.saturating_add(step).min(seq_hi - 1);
                     let Some(pseg) = self.read_bot_segment_child(genome_idx, probe, None)? else {
                         break;
                     };
+                    let next_after_probe = probe.saturating_add(1);
                     if pseg.start.saturating_add(pseg.length) > pos {
-                        found_bound = Some((prev, probe + 1));
+                        found_bound = Some((prev, next_after_probe));
                         break;
                     }
-                    prev = probe + 1;
-                    if probe + 1 >= seq_hi {
+                    prev = next_after_probe;
+                    if next_after_probe >= seq_hi {
                         break;
                     }
                     step <<= 1;
@@ -550,16 +554,29 @@ impl<R: Read + Seek> StreamingHalFile<R> {
         Ok(idx)
     }
 
-    fn step_up(
+    #[allow(clippy::too_many_arguments)]
+    fn step_up_into(
         &mut self,
         child_idx: usize,
         parent_idx: usize,
         frag: LiftedFrag,
-    ) -> std::io::Result<Vec<LiftedFrag>> {
-        let mut out = Vec::new();
+        max_active: usize,
+        max_scanned: usize,
+        out: &mut Vec<LiftedFrag>,
+    ) -> std::io::Result<()> {
         let mut idx = self.find_first_top_covering(child_idx, frag.dst_s)?;
         let n_tops = self.genomes[child_idx].num_top_segments;
+        let mut scanned = 0usize;
         while idx < n_tops {
+            scanned += 1;
+            if scanned > max_scanned {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "HAL step_up exceeded per-step scanned-segment cap ({max_scanned}) on genome {child_idx}"
+                    ),
+                ));
+            }
             let Some(tseg) = self.read_top_segment(child_idx, idx)? else {
                 break;
             };
@@ -603,6 +620,14 @@ impl<R: Read + Seek> StreamingHalFile<R> {
                         )
                     };
                     if p_e > p_s {
+                        if out.len() >= max_active {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!(
+                                    "HAL liftover active fragment cap ({max_active}) exceeded during step_up"
+                                ),
+                            ));
+                        }
                         out.push(LiftedFrag {
                             src_s: sub_src_s,
                             src_e: sub_src_e,
@@ -616,21 +641,35 @@ impl<R: Read + Seek> StreamingHalFile<R> {
             idx += 1;
         }
         self.genomes[child_idx].last_top_hint = Some(idx.saturating_sub(1));
-        Ok(out)
+        Ok(())
     }
 
-    fn step_down(
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn step_down_into(
         &mut self,
         parent_idx: usize,
         child_slot: usize,
         child_idx: usize,
         frag: LiftedFrag,
-    ) -> std::io::Result<Vec<LiftedFrag>> {
+        max_active: usize,
+        max_scanned: usize,
+        out: &mut Vec<LiftedFrag>,
+    ) -> std::io::Result<()> {
         const MAX_PARALOG_RING_HOPS: usize = 1_024;
-        let mut out = Vec::new();
         let mut idx = self.find_first_bot_covering(parent_idx, frag.dst_s)?;
         let n_bots = self.genomes[parent_idx].num_bottom_segments;
+        let mut scanned = 0usize;
+        let mut seen_extra: Vec<i64> = Vec::new();
         while idx < n_bots {
+            scanned += 1;
+            if scanned > max_scanned {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "HAL step_down exceeded per-step scanned-segment cap ({max_scanned}) on genome {parent_idx}"
+                    ),
+                ));
+            }
             let Some(bseg) = self.read_bot_segment_child(parent_idx, idx, Some(child_slot))? else {
                 break;
             };
@@ -652,7 +691,7 @@ impl<R: Read + Seek> StreamingHalFile<R> {
                     };
                     let mut cur_t = bseg.child_top_idx;
                     let first_t = cur_t;
-                    let mut seen_extra: Vec<i64> = Vec::new();
+                    seen_extra.clear();
                     let mut seen_hops = 0usize;
                     while cur_t >= 0 {
                         if seen_hops > 0 && (cur_t == first_t || seen_extra.contains(&cur_t)) {
@@ -692,6 +731,14 @@ impl<R: Read + Seek> StreamingHalFile<R> {
                             )
                         };
                         if c_e > c_s {
+                            if out.len() >= max_active {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    format!(
+                                        "HAL liftover active fragment cap ({max_active}) exceeded during step_down"
+                                    ),
+                                ));
+                            }
                             out.push(LiftedFrag {
                                 src_s: sub_src_s,
                                 src_e: sub_src_e,
@@ -707,7 +754,7 @@ impl<R: Read + Seek> StreamingHalFile<R> {
             idx += 1;
         }
         self.genomes[parent_idx].last_bot_hint = Some(idx.saturating_sub(1));
-        Ok(out)
+        Ok(())
     }
 
     pub(super) fn liftover_global(
@@ -717,6 +764,7 @@ impl<R: Read + Seek> StreamingHalFile<R> {
         end: u64,
     ) -> std::io::Result<Vec<LiftedFrag>> {
         const MAX_ACTIVE_FRAGMENTS: usize = 262_144;
+        const MAX_SEGMENTS_SCANNED_PER_STEP: usize = 4_194_304;
         let mut cur = vec![LiftedFrag {
             src_s: start,
             src_e: end,
@@ -724,22 +772,30 @@ impl<R: Read + Seek> StreamingHalFile<R> {
             dst_e: end,
             rev: false,
         }];
+        let mut next: Vec<LiftedFrag> = Vec::new();
+        let mut merged: Vec<LiftedFrag> = Vec::new();
         for &step in path {
-            let mut next = Vec::new();
-            for frag in cur {
-                let projected = if step.going_up {
-                    self.step_up(step.from, step.to, frag)?
+            next.clear();
+            for &frag in &cur {
+                if step.going_up {
+                    self.step_up_into(
+                        step.from,
+                        step.to,
+                        frag,
+                        MAX_ACTIVE_FRAGMENTS,
+                        MAX_SEGMENTS_SCANNED_PER_STEP,
+                        &mut next,
+                    )?;
                 } else {
-                    self.step_down(step.from, step.child_slot, step.to, frag)?
-                };
-                next.extend(projected);
-                if next.len() > MAX_ACTIVE_FRAGMENTS {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!(
-                            "HAL liftover active fragment cap ({MAX_ACTIVE_FRAGMENTS}) exceeded on interval [{start}, {end}); split large query intervals into smaller BED chunks"
-                        ),
-                    ));
+                    self.step_down_into(
+                        step.from,
+                        step.child_slot,
+                        step.to,
+                        frag,
+                        MAX_ACTIVE_FRAGMENTS,
+                        MAX_SEGMENTS_SCANNED_PER_STEP,
+                        &mut next,
+                    )?;
                 }
             }
             if next.is_empty() {
@@ -753,8 +809,9 @@ impl<R: Read + Seek> StreamingHalFile<R> {
             next.sort_unstable_by_key(|f| (f.src_s, f.dst_s, f.rev));
             next.dedup();
             let dst_g = &self.genomes[step.to];
-            let mut merged: Vec<LiftedFrag> = Vec::with_capacity(next.len());
-            for f in next {
+            merged.clear();
+            merged.reserve(next.len());
+            for &f in &next {
                 if let Some(last) = merged.last_mut()
                     && last.rev == f.rev
                     && last.src_e == f.src_s
@@ -772,7 +829,7 @@ impl<R: Read + Seek> StreamingHalFile<R> {
                     merged.push(f);
                 }
             }
-            cur = merged;
+            std::mem::swap(&mut cur, &mut merged);
         }
         Ok(cur)
     }

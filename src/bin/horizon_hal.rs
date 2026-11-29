@@ -8,13 +8,15 @@
 
 use anyhow::{Context, Result, bail};
 use horizon_aligner::hal::StreamingHalFile;
-use horizon_aligner::io_util::{open_text_reader, open_text_writer};
+use horizon_aligner::io_util::{open_text_reader, open_text_writer, read_bounded_line};
 use horizon_aligner::tba::{TbaBlock, TbaRow, VariationGfaBuilder};
 use std::collections::HashSet;
 use std::env;
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::path::Path;
 use std::time::Instant;
+
+const MAX_BED_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 const USAGE: &str = "\
 usage:
@@ -121,14 +123,14 @@ fn cmd_liftover(args: &[String]) -> Result<()> {
     if let Some(cap) = cache_chunks {
         hal.set_chunk_cache_cap(cap);
     }
-    let reader =
+    let mut reader =
         open_text_reader(Path::new(&bed)).with_context(|| format!("opening BED `{bed}`"))?;
     let mut writer = open_text_writer(out_path.as_deref())?;
 
     let mut in_rows = 0usize;
     let mut out_rows = 0usize;
-    for line_res in reader.lines() {
-        let line = line_res?;
+    let mut line = String::new();
+    while read_bounded_line(&mut reader, &mut line, MAX_BED_LINE_BYTES, "BED")? > 0 {
         let trimmed = line.trim();
         if trimmed.is_empty()
             || trimmed.starts_with('#')
@@ -137,20 +139,20 @@ fn cmd_liftover(args: &[String]) -> Result<()> {
         {
             continue;
         }
-        let cols: Vec<&str> = trimmed.split_ascii_whitespace().collect();
-        if cols.len() < 3 {
+        let mut cols = trimmed.split_ascii_whitespace();
+        let (Some(seq), Some(start_s), Some(end_s)) = (cols.next(), cols.next(), cols.next())
+        else {
             bail!("malformed BED row (expected >= 3 columns): `{trimmed}`");
-        }
-        let seq = cols[0];
-        let start: u64 = cols[1]
+        };
+        let start: u64 = start_s
             .parse()
-            .with_context(|| format!("invalid BED start `{}`", cols[1]))?;
-        let end: u64 = cols[2]
+            .with_context(|| format!("invalid BED start `{start_s}`"))?;
+        let end: u64 = end_s
             .parse()
-            .with_context(|| format!("invalid BED end `{}`", cols[2]))?;
-        let name = cols.get(3).copied().unwrap_or(".");
-        let score = cols.get(4).copied().unwrap_or("0");
-        let in_rev = cols.get(5).copied() == Some("-");
+            .with_context(|| format!("invalid BED end `{end_s}`"))?;
+        let name = cols.next().unwrap_or(".");
+        let score = cols.next().unwrap_or("0");
+        let in_rev = cols.next() == Some("-");
         in_rows += 1;
 
         let hits = hal.liftover_interval(&src, seq, start, end, &dst)?;

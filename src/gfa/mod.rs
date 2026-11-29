@@ -124,48 +124,72 @@ pub struct GfaWalk {
     pub tags: Option<String>,
 }
 
+/// Lazily iterate over a GFA v1.0 path `segment_names` field such as `14+,15-` yielding
+/// `(segment_name, is_forward)` steps with zero heap allocation.
+pub fn iter_path_steps(seg_names: &str) -> impl Iterator<Item = (&str, bool)> {
+    seg_names.split(',').filter_map(|tok| {
+        let tok = tok.trim();
+        if let Some(name) = tok.strip_suffix('+') {
+            (!name.is_empty()).then_some((name, true))
+        } else if let Some(name) = tok.strip_suffix('-') {
+            (!name.is_empty()).then_some((name, false))
+        } else {
+            None
+        }
+    })
+}
+
 /// Parse a GFA v1.0 path `segment_names` field such as `14+,15-` into `(segment_name, is_forward)` steps.
 #[must_use]
 pub fn parse_path_steps(seg_names: &str) -> Vec<(&str, bool)> {
-    seg_names
-        .split(',')
-        .filter_map(|tok| {
-            let tok = tok.trim();
-            if let Some(name) = tok.strip_suffix('+') {
-                (!name.is_empty()).then_some((name, true))
-            } else if let Some(name) = tok.strip_suffix('-') {
-                (!name.is_empty()).then_some((name, false))
-            } else {
-                None
+    iter_path_steps(seg_names).collect()
+}
+
+/// Zero-allocation iterator over GFA v1.1 walk steps (`>12<34>56`).
+pub struct WalkStepsIter<'a> {
+    walk: &'a str,
+    pos: usize,
+}
+
+impl<'a> Iterator for WalkStepsIter<'a> {
+    type Item = (&'a str, bool);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let bytes = self.walk.as_bytes();
+        while self.pos < bytes.len() {
+            let dir = bytes[self.pos];
+            if dir != b'>' && dir != b'<' {
+                self.pos += 1;
+                continue;
             }
-        })
-        .collect()
+            let is_fwd = dir == b'>';
+            let start = self.pos + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end] != b'>' && bytes[end] != b'<' {
+                end += 1;
+            }
+            self.pos = end;
+            if end > start {
+                return Some((&self.walk[start..end], is_fwd));
+            }
+        }
+        None
+    }
+}
+
+/// Lazily iterate over a GFA v1.1 walk string such as `>12<34>56` yielding
+/// `(segment_name, is_forward)` steps with zero heap allocation.
+#[inline]
+#[must_use]
+pub const fn iter_walk_steps(walk: &str) -> WalkStepsIter<'_> {
+    WalkStepsIter { walk, pos: 0 }
 }
 
 /// Parse a GFA v1.1 walk string such as `>12<34>56` into `(segment_name, is_forward)` steps.
 #[must_use]
 pub fn parse_walk_steps(walk: &str) -> Vec<(&str, bool)> {
-    let bytes = walk.as_bytes();
-    let mut steps = Vec::new();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let dir = bytes[i];
-        if dir != b'>' && dir != b'<' {
-            i += 1;
-            continue;
-        }
-        let is_fwd = dir == b'>';
-        let start = i + 1;
-        let mut end = start;
-        while end < bytes.len() && bytes[end] != b'>' && bytes[end] != b'<' {
-            end += 1;
-        }
-        if end > start {
-            steps.push((&walk[start..end], is_fwd));
-        }
-        i = end;
-    }
-    steps
+    iter_walk_steps(walk).collect()
 }
 
 /// Parse a GFA v1.0/v1.1 link overlap CIGAR string (e.g. `"0M"`, `"12M"`, `"*"`) into overlap bp.
@@ -400,13 +424,23 @@ where
             continue;
         }
 
-        let mut parts = trimmed.split('\t');
-        let record_type = parts.next().unwrap_or("");
+        let Some((record_type, rest)) = trimmed.split_once('\t') else {
+            if trimmed == "J" || trimmed == "C" {
+                continue;
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                match trimmed {
+                    "S" | "L" | "P" | "W" => format!("truncated GFA {trimmed} record"),
+                    other => format!("unrecognized GFA record type `{other}`"),
+                },
+            )
+            .into());
+        };
 
         let flow = match record_type {
             "S" => {
-                let mut s_parts = trimmed.splitn(4, '\t');
-                let _ = s_parts.next();
+                let mut s_parts = rest.splitn(3, '\t');
                 let name = req_gfa_field(s_parts.next(), "S", "name")?;
                 let raw_seq = req_gfa_field(s_parts.next(), "S", "sequence")?;
                 let raw_tags = s_parts.next().filter(|t| !t.is_empty());
@@ -417,6 +451,7 @@ where
                 }))?
             }
             "L" => {
+                let mut parts = rest.split('\t');
                 let from = req_gfa_field(parts.next(), "L", "from")?;
                 let from_orient =
                     parse_link_orient(Some(req_gfa_field(parts.next(), "L", "from_orient")?))?;
@@ -432,16 +467,17 @@ where
                     overlap,
                 }))?
             }
-            "P" => on_record(GfaRecordRef::Path(GfaPathRef {
-                name: req_gfa_field(parts.next(), "P", "name")?,
-                segment_names: req_gfa_field(parts.next(), "P", "segment_names")?,
-                overlaps: req_gfa_field(parts.next(), "P", "overlaps")?,
-            }))?,
-            "W" => {
-                let mut w_parts = trimmed.splitn(8, '\t');
-                let _ = w_parts.next();
-                on_record(GfaRecordRef::Walk(parse_walk_record_ref(w_parts)?))?
+            "P" => {
+                let mut parts = rest.split('\t');
+                on_record(GfaRecordRef::Path(GfaPathRef {
+                    name: req_gfa_field(parts.next(), "P", "name")?,
+                    segment_names: req_gfa_field(parts.next(), "P", "segment_names")?,
+                    overlaps: req_gfa_field(parts.next(), "P", "overlaps")?,
+                }))?
             }
+            "W" => on_record(GfaRecordRef::Walk(parse_walk_record_ref(
+                rest.splitn(7, '\t'),
+            )?))?,
             "J" | "C" => std::ops::ControlFlow::Continue(()),
             other => {
                 return Err(std::io::Error::new(

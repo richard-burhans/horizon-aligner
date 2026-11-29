@@ -45,7 +45,7 @@ Instead of forcing low-confidence sequences to align or arbitrarily breaking the
 
 ## 2. Availability and Compilation
 
-`horizon-aligner` is a pure Rust project. It requires `cargo` and `rustc` (Edition 2024).
+`horizon-aligner` is a pure Rust project. It requires `cargo` and `rustc` (`edition = "2024"`, MSRV Rust `1.88+`).
 
 ```bash
 cargo build --release
@@ -107,9 +107,11 @@ horizon_wga <target.fa> <query.fa> [max_contigs] [OPTIONS]
 * `--rbest`: Syntactic sugar for `--top-k 1` (Reciprocal Best Hit).
 * `--resolve-dups`: Enable overlap-clustered empirical MDL `k`-copy e-graph paralog resolution and pruning (`src/formats/dup_resolve.rs`).
 * `--respect-softmask`: Treat lowercase nucleotides as masked.
+* `--tantan`: Enable Frith (2011) 64 kb-chunked HMM tandem-repeat masking (`src/seeding/tantan.rs`).
+* `--train-hmm`: Run directional Pair-HMM Baum–Welch EM parameter training on seeded pairs (`src/mdl/train.rs`).
 * `--ry-seeds` / `--no-ry-seeds`: Toggle the 1-bit `MASK_RY18` (purine/pyrimidine) fallback seeding for deep divergence.
 * `--min-shared-seeds <N>`: Set the minimum number of shared seeds (default: 8).
-* `--min-top-lcb <N>`: Set the minimum length of the top LCB block.
+* `--min-top-lcb <N>`: Set the minimum total aligned bp (top LCB score) required to retain a contig pair.
 * `--min-fallback-cov <F>`: Trigger fallback seeding when primary coverage falls below `F`.
 * `--hsp-threshold <N>`: Override the Karlin–Altschul HSP ungapped extension score threshold.
 
@@ -136,51 +138,63 @@ horizon_tba [OPTIONS] <out_prefix> <max_contigs> <sp1=fa1> <sp2=fa2>...
 horizon_tba --from-mafs <maf_dir> [--tree <newick|file>] [-t N] [-q] <out_prefix> <sp1> <sp2>...
 horizon_tba --extend-maf <backbone.maf> [--tip-map <tsv>] [-t N] [-q] <out_prefix> <max_contigs> <hinge=fa>... <tip=fa>...
 ```
-Key options: `--tree <newick|file>`, `--hinges <sp1,sp2,...>`, `--auto-hinges <H>`, `--tip-map <tsv>`, `--progressive-ancestors`, `--ancestral-model <fitch|ml>`, `--max-outgroups <K>` (default `3`), `--emit-ancestors <dir>`, `--hal`, `--pairwise-dir <dir>`, `--pairwise-gz`, `--respect-softmask`, `--rbest | --top-k K | --all-pairs`, `-t/--threads <N>`, `-q/--quiet`.
+Key options: `--tree <newick|file>`, `--hinges <sp1,sp2,...>`, `--auto-hinges <H>`, `--tip-map <tsv>`, `--progressive-ancestors`, `--ancestral-model <fitch|ml>`, `--max-outgroups <K>` (default `3`), `--emit-ancestors <dir>`, `--hal`, `--variation-gfa`, `--out-gz`, `--tantan`, `--pairwise-dir <dir>`, `--pairwise-gz`, `--respect-softmask`, `--rbest | --top-k K | --all-pairs`, `-t/--threads <N>`, `-q/--quiet`.
 
 ### `horizon_gfa`
-Streams plain, BGZF/gzipped (`.gfa.gz`), `.zst`, or `stdin` (`-`) GFA v1.0/v1.1 graphs for `O(1)`-memory structural `stats`, `list-walks`, streaming two-pass chromosome FASTA `extract`, or Minigraph-style incremental `rgfa` construction (`src/rgfa.rs`).
+Streams plain, BGZF/gzipped (`.gfa.gz`), `.zst`, or `stdin` (`-`) GFA v1.0/v1.1 graphs for `O(1)`-memory structural `stats`, lightweight `qc`, `list-walks`, streaming two-pass chromosome FASTA `extract`, streaming MAF-to-variation-GFA `from-maf`, or Minigraph-style parallel incremental `rgfa` construction (`src/rgfa.rs`).
 
 ```bash
 horizon_gfa stats <in.gfa[.gz]|->
+horizon_gfa qc <in.gfa[.gz]|-> [--max-segments N]
 horizon_gfa list-walks <in.gfa[.gz]> [filter] [limit]
 horizon_gfa extract <in.gfa[.gz]> [--max-bp N] <sample_prefix:seq_id:out.fa>...
-horizon_gfa rgfa --ref <ref.fa> --query <q.fa> [--query <q2.fa>...] [--min-sv-bp 50] [--out <out.rgfa>]
+horizon_gfa from-maf <in.maf[.gz]|-> [--out <out.gfa[.gz]>]
+horizon_gfa rgfa --ref <ref.fa> --query <q.fa> [--query <q2.fa>...] [--min-sv-bp 50] [--respect-softmask] [-t N] [--out <out.rgfa>]
+```
+
+### `horizon_hal`
+Pure-Rust zero-`libhdf5` streaming multi-level HAL toolkit (`src/bin/horizon_hal.rs`, `src/hal/{hdf5_stream,stream_hal,stream_hal_genome,stream_hal_maf}.rs`) supporting multi-gigabyte HDF5 `v0`/`v1` `.hal` alignments in bounded RAM.
+
+```bash
+horizon_hal stats <file.hal> [--chroms <genome>]
+horizon_hal liftover <file.hal> --src <genome> --dst <genome> --bed <in.bed> [--out <out.bed>] [--cache-chunks <N>]
+horizon_hal to-maf <file.hal> --ref <genome> [--seq <name>] [--start <N>] [--length <N>] [--targets <g1,g2,...>] [--out <out.maf[.gz]>] [--cache-chunks <N>]
+horizon_hal to-gfa <file.hal> --ref <genome> [--seq <name>] [--start <N>] [--length <N>] [--targets <g1,g2,...>] [--out <out.gfa[.gz]>] [--cache-chunks <N>]
 ```
 
 ### `horizon_lift`
-Lifts BED or GFF3 coordinates between haplotypes in a GFA pangenome graph using two-pass `P`/`W` streaming, `--bridge-bp` micro-bubble coalescing (default `0`), `--min-frac` filtering (default `0.0`), `--to-chrom` target chromosome filtering, and UCSC reverse-strand arithmetic.
+Lifts BED or GFF3 coordinates either between haplotypes in a GFA pangenome graph (`--gfa`, two-pass `P`/`W` streaming) or across UCSC `.chain[.gz|.zst]` alignments (`--chain`, backed by a per-chromosome static augmented interval tree `ChainIntervalTree`), with `--bridge-bp` micro-bubble/gap coalescing (default `0`), `--bridge-chain` (bridge arbitrary gaps within the winning chain), `--min-frac` filtering (default `0.0`), `--to-chrom` target chromosome filtering, and UCSC reverse-strand arithmetic.
 
 ```bash
-horizon_lift --gfa <in.gfa[.gz|.zst]|-> --from <src_prefix> --to <tgt_prefix> (--bed <in.bed> | --gff <in.gff3>) [--out <out.bed>] [--unmapped <unmapped.bed>] [--bridge-bp 0] [--min-frac 0.0] [--to-chrom C1,C2]
+horizon_lift (--gfa <in.gfa[.gz|.zst]|-> --from <src_prefix> --to <tgt_prefix> | --chain <in.chain[.gz|.zst]|->) (--bed <in.bed> | --gff <in.gff3>) [--out <out.bed>] [--unmapped <unmapped.bed>] [--bridge-bp 0 | --bridge-chain] [--min-frac 0.0] [--to-chrom C1,C2]
 ```
 
 ### `horizon_clean`
-Scores candidate GFA `L`-line junctions with `bocpd_gc_profile` and MDL two-regime changepoint bit gain (`--min-cp-bits`), preserving `S`-line optional tags while severing low-support (`walk_support <= 1` by default, or `0` with `--prune-unsupported`) discordant edges into `HB:i:1` Horizon Bubbles, and optionally pruning low-haplotype-support segments (`--min-haplotypes`) or large bubbles (`--clip-bubbles-bp`).
+Scores candidate GFA `L`-line junctions with `bocpd_gc_profile` and MDL two-regime changepoint bit gain (`--min-cp-bits`), preserving `S`-line optional tags while severing low-support (`walk_support <= 1` by default, or `0` with `--prune-unsupported`) discordant edges with `#HB` comment markers (carrying `CP:f:` scores without emitting zero-length `*` segments), and optionally pruning low-haplotype-support segments (`--min-haplotypes`) or large bubbles (`--clip-bubbles-bp`).
 
 ```bash
-horizon_clean --gfa <in.gfa[.gz|.zst]|-> [--out <clean.gfa>] [--flank 128] [--min-cp-bits 12.0] [--prune-unsupported] [--min-haplotypes <K>] [--clip-bubbles-bp <N>]
+horizon_clean --gfa <in.gfa[.gz|.zst]|-> [--out <clean.gfa>] [--flank 128] [--min-cp-bits 12.0] [--prune-unsupported] [--min-haplotypes <K>] [--clip-bubbles-bp <N>] [-t N]
 ```
 
 ### `horizon_resolve`
-Runs standalone MDL-calibrated `k`-copy e-graph resolution (`MdlCostModel`) over a `u32`-interned `PackedGraph` (`src/bin/horizon_resolve/{main,snarl,resolve,vcf}.rs`) with $O(V + E)$ Tarjan biedged snarl decomposition and topological window-divergence estimation (`[0.02, 0.15]` heuristic unless `--divergence` is passed), canceling double inversions, collapsing tandem repeat arrays, streaming `S`-line sequences intact, updating `W`-line `end` bounds, pruning/synthesizing `L` links (assuming `0M` overlaps), and optionally projecting Tarjan snarls to phased VCFv4.2 (`--vcf`, `--vcf-ref`).
+Runs standalone MDL-calibrated `k`-copy e-graph resolution (`MdlCostModel`) over a `u32`-interned `PackedGraph` (`src/bin/horizon_resolve/{main,snarl,resolve,vcf,vcf_record,vcf_nested}.rs`) with $O(V + E)$ Tarjan biedged snarl decomposition and topological window-divergence estimation (`[0.02, 0.15]` heuristic unless `--divergence` is passed), canceling double inversions, collapsing tandem repeat arrays, streaming `S`-line sequences intact, updating `W`-line `end` bounds, pruning/synthesizing `L` links (assuming `0M` overlaps for walk rewriting), and optionally projecting Tarjan snarls (`LV=0`, plus optional `--nested-snarls` `LV=1` local bubbles and `SVTYPE=INV` annotations) to phased VCFv4.2 (`--vcf`, `--vcf-ref`).
 
 ```bash
-horizon_resolve <in.gfa[.gz|.zst]|-> [--out <resolved.gfa>] [--vcf <out.vcf[.gz]>] [--vcf-ref <sample>] [--max-bubble-steps 16] [--min-anchor-bp 200] [--divergence 0.02] [--collapse-dups] [--tag-walks]
+horizon_resolve <in.gfa[.gz|.zst]|-> [--out <resolved.gfa>] [--vcf <out.vcf[.gz]>] [--vcf-ref <sample>] [--nested-snarls] [--max-bubble-steps 16] [--min-anchor-bp 200] [--divergence 0.02] [--collapse-dups] [--tag-walks] [-t N]
 ```
 
 ### `horizon_filter`
-Streams `.paf[.gz|.zst]` or `stdin`, evaluates `FastGA`/`wfmash` PAF alignments with SDUST repeat masking, Pair-HMM MDL bit-savings, and operator-matched biological decoy CRC (`--crc-alpha`, `--crc-n-cal`, emitting `md:f:` and `hb:i:` tags), and optionally nets overlapping alignments (`--net` / `--max-occ`, `--keep-all`).
+Streams `.paf[.gz|.zst]` or `stdin`, evaluates `FastGA`/`wfmash` PAF alignments with SDUST repeat masking, Pair-HMM MDL bit-savings, and operator-matched biological decoy CRC (`--crc-alpha`, `--crc-n-cal`, emitting `md:f:` and `hb:i:` tags), and optionally nets overlapping alignments (`--net` / `--max-occ`, `--net-score mdl|log-length-ani`, `--keep-all`).
 
 ```bash
-horizon_filter --paf <in.paf[.gz|.zst]|-> [--query <q.fa>] [--target <t.fa>] [--seqs <all.fa>] [--out <out.paf[.gz|.zst]>] [-t N] [--min-bits <F>] [--crc-alpha <F>] [--crc-n-cal <N>] [--min-nonrepeat-bp <N>] [--min-len <N>] [--net | --max-occ <K>] [--keep-all]
+horizon_filter --paf <in.paf[.gz|.zst]|-> [--query <q.fa>] [--target <t.fa>] [--seqs <all.fa>] [--out <out.paf[.gz|.zst]>] [-t N] [--min-bits <F>] [--crc-alpha <F>] [--crc-n-cal <N>] [--min-nonrepeat-bp <N>] [--min-len <N>] [--net | --max-occ <K>] [--net-score mdl|log-length-ani] [--keep-all]
 ```
 
 ### `horizon_locus`
-Aligns all sequence pairs in a regional `impg`-style multi-FASTA (`.fa[.gz|.zst]`) using `SDUST + BOCPD/MDL + Aa5Index`, emitting `<prefix>.similarity.tsv` (`jaccard_cov`, `p_dist`, `jc69_dist`, Horizon Bubbles), `<prefix>.bionj.nwk` (BioNJ guide tree), `<prefix>.maf`, `<prefix>.gfa`, optional lossless `<prefix>.hnex` (`--hnex`), and optional ProbCons probabilistic consistency MSA (`--consistency`).
+Aligns all sequence pairs in a regional `impg`-style multi-FASTA (`.fa[.gz|.zst]`) using `SDUST + BOCPD/MDL + Aa5Index`, emitting `<prefix>.similarity.tsv` (`jaccard_cov`, `p_dist`, `jc69_dist`, Horizon Bubbles), `<prefix>.bionj.nwk` (BioNJ guide tree), `<prefix>.maf`, `<prefix>.gfa`, optional lossless `<prefix>.hnex` (`--hnex`), optional ProbCons probabilistic consistency MSA (`--consistency`), and optional codon frameshift repair (`--repair-frameshifts`).
 
 ```bash
-horizon_locus --fasta <locus.fa[.gz|.zst]> --out-prefix <prefix> [--ref <seq_name>] [--threads <N>] [--respect-softmask] [--hnex] [--consistency]
+horizon_locus --fasta <locus.fa[.gz|.zst]> --out-prefix <prefix> [--ref <seq_name>] [--threads <N>] [--respect-softmask] [--hnex] [--consistency] [--repair-frameshifts]
 ```
 
 ### `horizon_eval`

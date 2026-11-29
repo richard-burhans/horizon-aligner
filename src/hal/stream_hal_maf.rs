@@ -213,7 +213,14 @@ impl<R: Read + Seek> StreamingHalFile<R> {
         }
         let g_s = seq_meta.offset.saturating_add(clamped_s);
         let g_e = seq_meta.offset.saturating_add(clamped_e);
-        let path = self.find_tree_path(src_idx, dst_idx);
+        let path = match self.last_path.as_ref() {
+            Some((s, d, p)) if *s == src_idx && *d == dst_idx => p.clone(),
+            _ => {
+                let computed = self.find_tree_path(src_idx, dst_idx);
+                self.last_path = Some((src_idx, dst_idx, computed.clone()));
+                computed
+            }
+        };
         let mut all_lifted: Vec<LiftedFrag> = Vec::new();
         let mut cur_s = g_s;
         while cur_s < g_e {
@@ -389,6 +396,7 @@ impl<R: Read + Seek> StreamingHalFile<R> {
                 }
                 breaks.sort_unstable();
                 breaks.dedup();
+                let mut target_cursors = vec![0usize; per_target_frags.len()];
 
                 for win in breaks.windows(2) {
                     let sub_s = win[0];
@@ -414,9 +422,17 @@ impl<R: Read + Seek> StreamingHalFile<R> {
                     };
 
                     let mut target_rows: Vec<HalProjectedRow> = Vec::new();
-                    for (t_idx, frags) in &per_target_frags {
-                        for f in frags {
-                            if f.src_s > sub_s || f.src_e < sub_e {
+                    for ((t_idx, frags), cursor) in
+                        per_target_frags.iter().zip(target_cursors.iter_mut())
+                    {
+                        while *cursor < frags.len() && frags[*cursor].src_e <= sub_s {
+                            *cursor += 1;
+                        }
+                        for f in &frags[*cursor..] {
+                            if f.src_s > sub_s {
+                                break;
+                            }
+                            if f.src_e < sub_e {
                                 continue;
                             }
                             let off_lo = sub_s - f.src_s;

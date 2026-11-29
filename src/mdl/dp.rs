@@ -336,9 +336,17 @@ pub(crate) fn banded_mdl_gap_with_scratch(
             score_bits: 0.0,
         };
     }
-    if let Some(fast) =
-        super::dp_fast::try_diagonal_fast_path(seq_x, seq_y, min_block_bits, params, min_post_prob)
-    {
+    let eligible_gc = (n >= 16 && m >= 16 && min_post_prob <= 0.90)
+        .then(|| super::dp_fast::is_fast_path_eligible(seq_x, seq_y, params))
+        .flatten();
+    if let Some(fast) = super::dp_fast::try_diagonal_fast_path(
+        seq_x,
+        seq_y,
+        min_block_bits,
+        params,
+        min_post_prob,
+        eligible_gc,
+    ) {
         return fast;
     }
     if let Some(fast_vit) = super::dp_fast::try_banded_viterbi_fast_path(
@@ -348,6 +356,7 @@ pub(crate) fn banded_mdl_gap_with_scratch(
         min_block_bits,
         params,
         min_post_prob,
+        eligible_gc,
         scratch,
     ) {
         return fast_vit;
@@ -359,6 +368,7 @@ pub(crate) fn banded_mdl_gap_with_scratch(
         min_block_bits,
         params,
         min_post_prob,
+        eligible_gc.is_some(),
         scratch,
     ) {
         return trimmed;
@@ -374,6 +384,7 @@ pub(crate) fn banded_mdl_gap_with_scratch(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_prefix_suffix_trimmed_gap(
     seq_x: &[u8],
     seq_y: &[u8],
@@ -381,16 +392,12 @@ fn try_prefix_suffix_trimmed_gap(
     min_block_bits: f64,
     params: &HmmParams,
     min_post_prob: f64,
+    fast_eligible: bool,
     scratch: &mut DpScratch,
 ) -> Option<GapResult> {
     let n = seq_x.len();
     let m = seq_y.len();
-    if n < 24
-        || m < 24
-        || min_post_prob > 0.90
-        || !min_block_bits.is_finite()
-        || super::dp_fast::is_fast_path_eligible(seq_x, seq_y, params).is_none()
-    {
+    if n < 24 || m < 24 || min_post_prob > 0.90 || !min_block_bits.is_finite() || !fast_eligible {
         return None;
     }
     let (pref, suff) = super::dp_fast::matching_prefix_suffix_lens(seq_x, seq_y);

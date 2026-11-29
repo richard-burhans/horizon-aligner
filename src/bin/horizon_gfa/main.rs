@@ -33,8 +33,7 @@ fn cmd_stats(gfa_path: &str) -> Result<()> {
     })?;
 
     let elapsed = t0.elapsed().as_secs_f64();
-    #[allow(clippy::cast_precision_loss)]
-    let hwm_mb = horizon_aligner::read_vm_hwm_kb().map_or(0.0, |kb| kb as f64 / 1024.0);
+    let hwm_mb = horizon_aligner::read_vm_hwm_mb();
     println!(
         "gfa={gfa_path} elapsed={elapsed:.2}s peak_rss_mb={hwm_mb:.1} segments={s_count} segment_bp={s_bases} links={l_count} paths={p_count} walks={w_count}"
     );
@@ -246,32 +245,30 @@ fn cmd_extract(gfa_path: &str, specs: &[ExtractSpec], max_bp: Option<usize>) -> 
             let cap = max_bp.unwrap_or(usize::MAX);
             'steps: for (seg, is_fwd) in steps {
                 let seg_seq = &seg_map[seg];
+                let mut push_base = |b: u8| -> std::io::Result<bool> {
+                    if total_written >= cap {
+                        return Ok(false);
+                    }
+                    line_buf[line_pos] = b;
+                    line_pos += 1;
+                    total_written += 1;
+                    if line_pos == 80 {
+                        writer.write_all(&line_buf)?;
+                        writer.write_all(b"\n")?;
+                        line_pos = 0;
+                    }
+                    Ok(true)
+                };
                 if *is_fwd {
                     for &b in seg_seq {
-                        if total_written >= cap {
+                        if !push_base(b)? {
                             break 'steps;
-                        }
-                        line_buf[line_pos] = b;
-                        line_pos += 1;
-                        total_written += 1;
-                        if line_pos == 80 {
-                            writer.write_all(&line_buf)?;
-                            writer.write_all(b"\n")?;
-                            line_pos = 0;
                         }
                     }
                 } else {
                     for &b in seg_seq.iter().rev() {
-                        if total_written >= cap {
+                        if !push_base(horizon_aligner::seeding::complement_base(b))? {
                             break 'steps;
-                        }
-                        line_buf[line_pos] = horizon_aligner::seeding::complement_base(b);
-                        line_pos += 1;
-                        total_written += 1;
-                        if line_pos == 80 {
-                            writer.write_all(&line_buf)?;
-                            writer.write_all(b"\n")?;
-                            line_pos = 0;
                         }
                     }
                 }
@@ -282,35 +279,28 @@ fn cmd_extract(gfa_path: &str, specs: &[ExtractSpec], max_bp: Option<usize>) -> 
             }
         }
         writer.finish()?;
+        let msg = format!(
+            "wrote {} ({} bp, id={})",
+            spec.out_fa, total_written, header_id
+        );
         if any_stdout {
-            eprintln!(
-                "wrote {} ({} bp, id={})",
-                spec.out_fa, total_written, header_id
-            );
+            eprintln!("{msg}");
         } else {
-            println!(
-                "wrote {} ({} bp, id={})",
-                spec.out_fa, total_written, header_id
-            );
+            println!("{msg}");
         }
     }
 
-    #[allow(clippy::cast_precision_loss)]
-    let hwm_mb = horizon_aligner::read_vm_hwm_kb().map_or(0.0, |kb| kb as f64 / 1024.0);
+    let hwm_mb = horizon_aligner::read_vm_hwm_mb();
+    let done_msg = format!(
+        "extract_done elapsed={:.2}s peak_rss_mb={:.1} cached_segments={}",
+        t0.elapsed().as_secs_f64(),
+        hwm_mb,
+        seg_map.len()
+    );
     if any_stdout {
-        eprintln!(
-            "extract_done elapsed={:.2}s peak_rss_mb={:.1} cached_segments={}",
-            t0.elapsed().as_secs_f64(),
-            hwm_mb,
-            seg_map.len()
-        );
+        eprintln!("{done_msg}");
     } else {
-        println!(
-            "extract_done elapsed={:.2}s peak_rss_mb={:.1} cached_segments={}",
-            t0.elapsed().as_secs_f64(),
-            hwm_mb,
-            seg_map.len()
-        );
+        println!("{done_msg}");
     }
     Ok(())
 }
@@ -347,8 +337,7 @@ fn cmd_from_maf(args: &[String]) -> Result<()> {
     let mut writer = horizon_aligner::gfa::open_output_writer(out_path.as_deref())?;
     let stats = horizon_aligner::tba::write_variation_gfa_from_maf_reader(reader, &mut writer)?;
     writer.finish()?;
-    #[allow(clippy::cast_precision_loss)]
-    let hwm_mb = horizon_aligner::read_vm_hwm_kb().map_or(0.0, |kb| kb as f64 / 1024.0);
+    let hwm_mb = horizon_aligner::read_vm_hwm_mb();
     eprintln!(
         "horizon_gfa from-maf: blocks={} segments={} segment_bp={} links={} walks={} poly_runs={} elapsed={:.2}s peak_rss_mb={:.1}",
         stats.blocks_processed,
@@ -426,7 +415,7 @@ fn cmd_rgfa(args: &[String]) -> Result<()> {
             .iter()
             .map(|(n, s)| (n.as_str(), s.as_slice()))
             .collect();
-        total_svs += graph.graft_assembly_contigs(&q_refs);
+        total_svs += graph.try_graft_assembly_contigs(&q_refs)?;
     }
     let mut writer = horizon_aligner::gfa::open_output_writer(out_path.as_deref())?;
     graph.write_rgfa(&mut writer)?;

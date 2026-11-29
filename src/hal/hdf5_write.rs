@@ -424,7 +424,7 @@ impl HalAlignment {
     #[must_use]
     pub fn to_hdf5_bytes(&self) -> Vec<u8> {
         self.write_hdf5_to(Cursor::new(Vec::new()))
-            .map_or_default(Cursor::into_inner)
+            .map_or_else(|_| Vec::new(), Cursor::into_inner)
     }
 
     /// Write this `HalAlignment` to disk as an HDF5 `v0` `.hal` file, streaming directly

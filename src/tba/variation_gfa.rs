@@ -9,6 +9,7 @@
 
 use super::model::{TbaBlock, for_each_multi_tba_block_reader};
 use super::writer::write_maf_block;
+use crate::dna::complement_base;
 use crate::formats::strip_sample_prefix;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -92,7 +93,10 @@ pub struct VariationGfaBuilder<W: Write> {
     out: W,
     next_seg_id: u64,
     stats: VariationGfaStats,
-    walks: BTreeMap<(String, String), Vec<VarWalkVisit>>,
+    /// Deterministic sorted map from `(species, contig)` to dense walk-vector index.
+    walk_keys: BTreeMap<(String, String), usize>,
+    /// Compact 24-byte walk visits indexed by `walk_keys`.
+    walk_visits: Vec<Vec<VarWalkVisit>>,
     /// Deterministic global rGFA rank (`SR:i:`) per species so every `SN:Z:` has a unique rank.
     species_ranks: HashMap<String, usize>,
     /// Optional source FASTA sequences keyed by `(species, stripped_contig)` used to splice
@@ -100,6 +104,7 @@ pub struct VariationGfaBuilder<W: Write> {
     source_seqs: HashMap<(String, String), Vec<u8>>,
     // Reusable per-block scratch buffers (zero per-column heap allocation).
     row_offsets: Vec<usize>,
+    row_walk_idx: Vec<usize>,
     prev_gids: Vec<u16>,
     cur_gids: Vec<u16>,
     base_to_gid: [u16; 256],
@@ -107,6 +112,7 @@ pub struct VariationGfaBuilder<W: Write> {
     group_first_row: Vec<usize>,
     group_counts: Vec<usize>,
     group_seg_ids: Vec<u64>,
+    group_inverted: Vec<bool>,
     seq_buf: Vec<u8>,
 }
 
@@ -155,10 +161,12 @@ impl<W: Write> VariationGfaBuilder<W> {
             out,
             next_seg_id: 1,
             stats: VariationGfaStats::default(),
-            walks: BTreeMap::new(),
+            walk_keys: BTreeMap::new(),
+            walk_visits: Vec::new(),
             species_ranks: HashMap::new(),
             source_seqs: HashMap::new(),
             row_offsets: Vec::new(),
+            row_walk_idx: Vec::new(),
             prev_gids: Vec::new(),
             cur_gids: Vec::new(),
             base_to_gid: [0u16; 256],
@@ -166,6 +174,7 @@ impl<W: Write> VariationGfaBuilder<W> {
             group_first_row: Vec::with_capacity(8),
             group_counts: Vec::with_capacity(8),
             group_seg_ids: Vec::with_capacity(8),
+            group_inverted: Vec::with_capacity(8),
             seq_buf: Vec::new(),
         })
     }
@@ -205,24 +214,46 @@ impl<W: Write> VariationGfaBuilder<W> {
         self.row_offsets.clear();
         self.row_offsets.resize(n_rows, 0);
 
+        // Resolve each block row's `(species, contig)` walk index ONCE per block instead of
+        // cloning two `String`s and probing the `BTreeMap` on every column run x row.
+        self.row_walk_idx.clear();
+        self.row_walk_idx.reserve(n_rows);
+        for row in &blk.rows {
+            let stripped = strip_sample_prefix(&row.contig, &row.species);
+            let idx = if let Some(&i) = self
+                .walk_keys
+                .get(&(row.species.clone(), stripped.to_owned()))
+            {
+                i
+            } else {
+                let i = self.walk_visits.len();
+                self.walk_keys
+                    .insert((row.species.clone(), stripped.to_owned()), i);
+                self.walk_visits.push(Vec::new());
+                i
+            };
+            self.row_walk_idx.push(idx);
+        }
+
         let mut col = 0usize;
+        let mut num_groups = usize::from(classify_column(
+            &mut self.base_to_gid,
+            &mut self.touched_bases,
+            blk,
+            0,
+            &mut self.prev_gids,
+        ));
         while col < n_cols {
-            let num_groups = usize::from(classify_column(
-                &mut self.base_to_gid,
-                &mut self.touched_bases,
-                blk,
-                col,
-                &mut self.prev_gids,
-            ));
             let mut end_col = col + 1;
+            let mut next_num_groups = 0usize;
             while end_col < n_cols {
-                let _ = classify_column(
+                next_num_groups = usize::from(classify_column(
                     &mut self.base_to_gid,
                     &mut self.touched_bases,
                     blk,
                     end_col,
                     &mut self.cur_gids,
-                );
+                ));
                 if self.cur_gids != self.prev_gids {
                     break;
                 }
@@ -230,6 +261,8 @@ impl<W: Write> VariationGfaBuilder<W> {
             }
             let run_len = end_col - col;
             if num_groups == 0 {
+                std::mem::swap(&mut self.prev_gids, &mut self.cur_gids);
+                num_groups = next_num_groups;
                 col = end_col;
                 continue;
             }
@@ -239,7 +272,8 @@ impl<W: Write> VariationGfaBuilder<W> {
                 self.stats.polymorphic_runs += 1;
             }
 
-            // Record first representative row and member count for each allele group `1..=num_groups`.
+            // Record representative row (preferring '+' strand so `S` sequence directly matches
+            // rGFA forward `SN:Z:`/`SO:i:` coordinates) and member count for each group `1..=num_groups`.
             self.group_first_row.clear();
             self.group_first_row.resize(num_groups, usize::MAX);
             self.group_counts.clear();
@@ -247,7 +281,10 @@ impl<W: Write> VariationGfaBuilder<W> {
             for (ri, &gid) in self.prev_gids.iter().enumerate() {
                 if gid > 0 {
                     let g = usize::from(gid - 1);
-                    if self.group_first_row[g] == usize::MAX {
+                    let cur_rep = self.group_first_row[g];
+                    if cur_rep == usize::MAX
+                        || (blk.rows[cur_rep].strand == '-' && blk.rows[ri].strand != '-')
+                    {
                         self.group_first_row[g] = ri;
                     }
                     self.group_counts[g] += 1;
@@ -257,6 +294,8 @@ impl<W: Write> VariationGfaBuilder<W> {
             // Emit one sequence-bearing `S` segment per distinct allele group.
             self.group_seg_ids.clear();
             self.group_seg_ids.resize(num_groups, 0);
+            self.group_inverted.clear();
+            self.group_inverted.resize(num_groups, false);
             for g in 0..num_groups {
                 let rep_ri = self.group_first_row[g];
                 let rep = &blk.rows[rep_ri];
@@ -265,9 +304,22 @@ impl<W: Write> VariationGfaBuilder<W> {
                 self.group_seg_ids[g] = seg_id;
 
                 let sr_rank = self.rank_for_species(&rep.species);
+                let inv = rep.strand == '-';
+                self.group_inverted[g] = inv;
                 self.seq_buf.clear();
-                self.seq_buf
-                    .extend(rep.seq[col..end_col].iter().map(u8::to_ascii_uppercase));
+                if inv {
+                    // All rows in this allele group are on '-', so emit the reverse-complement
+                    // forward contig sequence to match rGFA `SN:Z:`/`SO:i:` and flip walk strand.
+                    self.seq_buf.extend(
+                        rep.seq[col..end_col]
+                            .iter()
+                            .rev()
+                            .map(|&b| complement_base(b).to_ascii_uppercase()),
+                    );
+                } else {
+                    self.seq_buf
+                        .extend(rep.seq[col..end_col].iter().map(u8::to_ascii_uppercase));
+                }
                 let seq_str = std::str::from_utf8(&self.seq_buf).map_err(|e| {
                     std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -296,11 +348,12 @@ impl<W: Write> VariationGfaBuilder<W> {
                 if gid == 0 {
                     continue;
                 }
-                let seg_id = self.group_seg_ids[usize::from(gid - 1)];
-                let stripped = strip_sample_prefix(&row.contig, &row.species);
+                let g = usize::from(gid - 1);
+                let seg_id = self.group_seg_ids[g];
                 let (fwd_s, fwd_e) = row.fwd_interval();
-                let is_fwd = row.strand != '-';
-                let (sub_s, sub_e) = if is_fwd {
+                let row_is_fwd = row.strand != '-';
+                let walk_is_fwd = row_is_fwd ^ self.group_inverted[g];
+                let (sub_s, sub_e) = if row_is_fwd {
                     let s = fwd_s + self.row_offsets[ri];
                     (s, s + run_len)
                 } else {
@@ -309,12 +362,12 @@ impl<W: Write> VariationGfaBuilder<W> {
                     (s, e)
                 };
                 self.row_offsets[ri] += run_len;
-                self.walks
-                    .entry((row.species.clone(), stripped.to_owned()))
-                    .or_default()
-                    .push(VarWalkVisit::new(sub_s, sub_e, seg_id, is_fwd));
+                let w_idx = self.row_walk_idx[ri];
+                self.walk_visits[w_idx].push(VarWalkVisit::new(sub_s, sub_e, seg_id, walk_is_fwd));
             }
 
+            std::mem::swap(&mut self.prev_gids, &mut self.cur_gids);
+            num_groups = next_num_groups;
             col = end_col;
         }
         Ok(())
@@ -328,7 +381,8 @@ impl<W: Write> VariationGfaBuilder<W> {
         // Pack oriented link endpoints `(seg_id << 1) | is_fwd` into `(u64, u64)` (16 B/entry).
         let mut emitted_links: HashSet<(u64, u64)> = HashSet::new();
         let mut step_buf = String::new();
-        for ((species, contig), mut visits) in self.walks {
+        for ((species, contig), w_idx) in self.walk_keys {
+            let mut visits = std::mem::take(&mut self.walk_visits[w_idx]);
             visits.sort_unstable_by_key(|v| (v.fwd_start, v.fwd_end, v.seg_dir));
             let sr_rank = if let Some(&r) = self.species_ranks.get(&species) {
                 r
@@ -698,5 +752,41 @@ mod tests {
             "opposite-strand `>1>2` and `<2<1` must deduplicate to 1 canonical L line:\n{gfa_str}"
         );
         assert_eq!(stats.links_emitted, 1);
+    }
+
+    #[test]
+    fn variation_gfa_minus_only_allele_group_emits_forward_rgfa_sequence_and_fwd_walk() {
+        // sp1 ('+') has AAAA; sp2 ('-') aligns with block seq "AAAC", meaning sp2's forward contig
+        // carries revcomp("AAAC") = "GTTT" at fwd [10..14).
+        let blocks = vec![TbaBlock {
+            score: 10.0,
+            rows: vec![
+                mk_row("sp1", "chr1", 0, '+', b"AAAA"),
+                TbaRow {
+                    species: "sp2".to_owned(),
+                    contig: "chr1".to_owned(),
+                    start: 100 - 14, // fwd [10..14)
+                    size: 4,
+                    strand: '-',
+                    src_size: 100,
+                    seq: b"AAAC".to_vec(),
+                },
+            ],
+        }];
+        let mut maf_buf = Vec::new();
+        let mut gfa_buf = Vec::new();
+        let _ = write_tba_maf_and_variation_gfa(&blocks, &mut maf_buf, &mut gfa_buf).expect("ok");
+        let gfa = String::from_utf8(gfa_buf).expect("utf8");
+        // Cols 0..3 ("AAA") are shared -> sp1 '+' is representative -> S 1 AAA, sp2 walks <1.
+        // Col 3 differs: sp1 has 'A' (S 2 A), sp2 ('-' only!) has 'C' -> revcomp 'G' at SO:i:10 (S 3 G),
+        // so sp2 walks `>3<1` spelling `G` + revcomp(`AAA`) = `GTTT`!
+        assert!(
+            gfa.contains("S\t3\tG\tLN:i:1\tSP:i:1\tSN:Z:sp2.chr1\tSO:i:10\t"),
+            "minus-only allele group must emit forward contig base 'G' matching SO:i:10:\n{gfa}"
+        );
+        assert!(
+            gfa.contains("W\tsp2\t0\tchr1\t10\t14\t>3<1"),
+            "sp2 forward walk must traverse >3<1 to spell forward GTTT:\n{gfa}"
+        );
     }
 }

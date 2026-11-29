@@ -122,8 +122,7 @@ fn main() -> Result<()> {
     let stats = clean_gfa(effective_gfa, &opts.cfg, &mut w)?;
     w.finish()?;
 
-    #[allow(clippy::cast_precision_loss)]
-    let hwm_mb = horizon_aligner::read_vm_hwm_kb().map_or(0.0, |kb| kb as f64 / 1024.0);
+    let hwm_mb = horizon_aligner::read_vm_hwm_mb();
     eprintln!(
         "horizon_clean: total_links={} kept={} severed={} dropped={} bubbles={} split_walks={} dropped_low_hap_segs={} clipped_bubbles={} elapsed={:.2}s peak_rss_mb={:.1}",
         stats.total_links,

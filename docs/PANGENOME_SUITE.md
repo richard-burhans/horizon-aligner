@@ -21,15 +21,15 @@ The `horizon` suite extends beyond pairwise whole-genome alignment (WGA) by buil
 
 ## 3. Global Structural Paralog Resolution & Snarl VCF Export (`src/egraph.rs` + `horizon_resolve`)
 **The Problem:** Complex structural variants (nested inversions, multi-copy tandem duplications) produce cyclical or tangled graph topologies that complicate downstream variant calling and visualization.  
-**The Implementation (`src/egraph.rs`, `src/bin/horizon_resolve/{main,snarl,resolve,vcf,vcf_nested}.rs`):**
+**The Implementation (`src/egraph.rs`, `src/bin/horizon_resolve/{main,snarl,resolve,vcf,vcf_record,vcf_nested}.rs`):**
 * `src/egraph.rs` uses deterministic `BTreeMap`/`BTreeSet` e-classes with leaf-scaled `MdlCostModel` (`extract_min_mdl_cost`), calibrating leaf catalog pointer bits ($\log_2 K$), `seq` (`1.0` bit), `inv` (`1.0` bit), and `dup`/`repeat:k` copy-header + sequence residual bits ($H_2(d) + d \log_2 3$).
 * Active both inside `horizon_wga --resolve-dups` (overlap-clustered empirical MDL paralog pruning emitting `# EG:Z:` tags) and as standalone `horizon_resolve`, which streams GFA v1.0/v1.1 `P`/`W` lines into a `u32`-interned `PackedGraph`, decomposes graphs via $O(V + E)$ iterative Tarjan biedged bridge decomposition, estimates window divergence via a topological `[0.02, 0.15]` heuristic (with optional `--divergence` override), cancels double inversions, collapses `k`-copy tandem arrays (`--collapse-dups`, `--tag-walks`), updates `W`-line `end` bounds, prunes/synthesizes `L` links (assuming `0M` overlaps), and optionally projects Tarjan snarls to phased haplotype VCFv4.2 (`--vcf`, `--vcf-ref`).
 
 ## 4. Graph- and Chain-Aware Exact Liftover (`horizon_lift`)
 **The Problem:** Lifting genomic annotations between haplotypes in a pangenome or across whole-genome UCSC `.chain` alignments is prone to coordinate-translation bugs and fragmentation.  
-**The Implementation (`src/bin/horizon_lift/{main,lift,chain_lift,features}.rs`):**
-* Uses `horizon_aligner::coord::Interval` (0-based half-open + UCSC reverse-strand arithmetic) across both UCSC `.chain` files (`--chain`, matching UCSC Kent `liftOver v482` identically on 8,928/8,928 lifted features under `--min-frac 0.95 --bridge-bp 100000`) and two-pass GFA `P`/`W` streaming (`--gfa`, `wanted_chroms`-filtered).
-* Supports BED and GFF3 inputs, forward and inverted segments, flanking-context Jaccard paralog tie-breaking, `--bridge-bp` micro-bubble/chain bridging, `--min-frac` filtering, `--to-chrom` target filtering, and explicit `EXACT` / `PARTIAL` / `SPLIT_k/N` / `DUP` / `--unmapped` reporting.
+**The Implementation (`src/bin/horizon_lift/{main,lift,chain,features}.rs`):**
+* Uses `horizon_aligner::coord::Interval` (0-based half-open + UCSC reverse-strand arithmetic) across both UCSC `.chain` files (`--chain`, backed by a per-chromosome static augmented interval tree `ChainIntervalTree` and streaming `parse_ucsc_chains_reader`) and two-pass GFA `P`/`W` streaming (`--gfa`, `wanted_chroms`-filtered).
+* Supports BED and GFF3 inputs, forward and inverted segments, flanking-context Jaccard paralog tie-breaking, `--bridge-bp` / `--bridge-chain` micro-bubble and chain gap bridging, `--min-frac` filtering, `--to-chrom` target filtering, and explicit `EXACT` / `PARTIAL` / `SPLIT_k/N` / `DUP` / `--unmapped` reporting.
 
 ## 5. Streaming PAF Filtering & Regional Locus Alignment (`horizon_filter`, `horizon_locus`)
 * **`horizon_filter` (`src/bin/horizon_filter.rs`, `src/paf.rs`, `src/paf_filter/`):** Streams `.paf[.gz|.zst]` or `stdin`, evaluates alignments with SDUST repeat masking (`--min-nonrepeat-bp`), Pair-HMM MDL bit-savings (`score_paf_record_with_floor`), and nested `CrcCache` operator-matched biological decoy CRC (`--crc-alpha`, `--crc-n-cal`, `md:f:` / `hb:i:`), and optionally nets overlapping alignments (`--net` / `--max-occ`, `--net-score mdl|log-length-ani`, `--keep-all`).

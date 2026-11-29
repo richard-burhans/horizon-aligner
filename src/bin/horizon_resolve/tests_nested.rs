@@ -801,3 +801,142 @@ fn vcf_inversion_detection_handles_internal_indel_and_rejects_unbalanced_repeate
     );
     Ok(())
 }
+
+#[test]
+fn non_zero_overlap_direct_bypass_preserves_exact_deletion_length() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!(
+        "horizon_resolve_km_bypass_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&dir)?;
+    let gfa_in = dir.join("km_bypass.gfa");
+    // Uniform 1M overlap graph:
+    //   REF: u(AAAAC) -1M-> mid(CGGGTC) -1M-> v(CTTTT)  => AAAACGGGTCTTTT (14 bp)
+    //   ALT: u(AAAAC) -1M-> v(CTTTT)                   => AAAACTTTT       (9 bp)
+    // True deletion is 5 bp (`GGGTC`): left-anchored at POS=5 as REF=CGGGTC, ALT=C.
+    std::fs::write(
+        &gfa_in,
+        "H\tVN:Z:1.0\n\
+         S\tu\tAAAAC\n\
+         S\tmid\tCGGGTC\n\
+         S\tv\tCTTTT\n\
+         L\tu\t+\tmid\t+\t1M\n\
+         L\tmid\t+\tv\t+\t1M\n\
+         L\tu\t+\tv\t+\t1M\n\
+         W\tREF\t0\tchr1\t0\t14\t>u>mid>v\n\
+         W\tALT\t0\tchr1\t0\t9\t>u>v\n",
+    )?;
+    let cli = CliArgs {
+        gfa_in: gfa_in.to_string_lossy().to_string(),
+        out_path: None,
+        vcf_path: Some("out.vcf".to_owned()),
+        vcf_ref: Some("REF".to_owned()),
+        nested_snarls: false,
+        collapse_dups: false,
+        tag_walks: false,
+        max_bubble_steps: 16,
+        min_anchor_bp: 5,
+        divergence: None,
+        threads: None,
+    };
+    let graph = pass1_index(&cli.gfa_in, cli.min_anchor_bp)?;
+    let mut gfa_buf = Vec::new();
+    let mut cap = resolve::VcfCapture::with_segments(graph.num_segs());
+    let _ = pass2_rewrite(&cli.gfa_in, &mut gfa_buf, &graph, &cli, Some(&mut cap))?;
+    let mut vcf_buf = Vec::new();
+    let _ = export_snarl_vcf(
+        &graph,
+        &cap.seg_seqs,
+        &cap.walks,
+        Some("REF"),
+        false,
+        64,
+        &mut vcf_buf,
+    )?;
+    let _ = std::fs::remove_dir_all(&dir);
+    let text = String::from_utf8(vcf_buf)?;
+    let rows: Vec<Vec<&str>> = text
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(|l| l.split('\t').collect())
+        .collect();
+    assert_eq!(rows.len(), 1, "expected 1 deletion record:\n{text}");
+    assert_eq!(rows[0][1], "5");
+    assert_eq!(rows[0][3], "CGGGTC", "must preserve all 5 deleted bases");
+    assert_eq!(rows[0][4], "C");
+    Ok(())
+}
+
+#[test]
+fn multiallelic_inversion_plus_deletion_does_not_inflate_svlen_by_anchor_base() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!(
+        "horizon_resolve_inv_del_svlen_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&dir)?;
+    let gfa_in = dir.join("inv_del.gfa");
+    // 60-bp invertible segment + deletion ALT at the same snarl triggers 1-bp left-anchoring.
+    // `SVLEN` must report the 60-bp reference inversion span, not 61.
+    let inv60 = "ACGTTGCATGCAACGTTGCATGCAACGTTGCATGCAACGTTGCATGCAACGTTGCATGCA";
+    assert_eq!(inv60.len(), 60);
+    std::fs::write(
+        &gfa_in,
+        format!(
+            "H\tVN:Z:1.1\n\
+             S\ta\tAAAAAAAAAA\n\
+             S\ti60\t{inv60}\n\
+             S\tb\tTTTTTTTTTT\n\
+             L\ta\t+\ti60\t+\t0M\n\
+             L\ti60\t+\tb\t+\t0M\n\
+             L\ta\t+\ti60\t-\t0M\n\
+             L\ti60\t-\tb\t+\t0M\n\
+             L\ta\t+\tb\t+\t0M\n\
+             W\tREF\t0\tchr1\t0\t80\t>a>i60>b\n\
+             W\tINV\t0\tchr1\t0\t80\t>a<i60>b\n\
+             W\tDEL\t0\tchr1\t0\t20\t>a>b\n"
+        ),
+    )?;
+    let cli = CliArgs {
+        gfa_in: gfa_in.to_string_lossy().to_string(),
+        out_path: None,
+        vcf_path: Some("out.vcf".to_owned()),
+        vcf_ref: Some("REF".to_owned()),
+        nested_snarls: false,
+        collapse_dups: false,
+        tag_walks: false,
+        max_bubble_steps: 16,
+        min_anchor_bp: 10,
+        divergence: None,
+        threads: None,
+    };
+    let graph = pass1_index(&cli.gfa_in, cli.min_anchor_bp)?;
+    let mut gfa_buf = Vec::new();
+    let mut cap = resolve::VcfCapture::with_segments(graph.num_segs());
+    let _ = pass2_rewrite(&cli.gfa_in, &mut gfa_buf, &graph, &cli, Some(&mut cap))?;
+    let mut vcf_buf = Vec::new();
+    let _ = export_snarl_vcf(
+        &graph,
+        &cap.seg_seqs,
+        &cap.walks,
+        Some("REF"),
+        false,
+        64,
+        &mut vcf_buf,
+    )?;
+    let _ = std::fs::remove_dir_all(&dir);
+    let text = String::from_utf8(vcf_buf)?;
+    let rows: Vec<Vec<&str>> = text
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(|l| l.split('\t').collect())
+        .collect();
+    assert_eq!(rows.len(), 1, "expected 1 multiallelic site:\n{text}");
+    assert!(
+        rows[0][7].contains("SVTYPE=INV;END=70;SVLEN=60;"),
+        "expected SVLEN=60 (not 61) and END=70, got INFO: {}",
+        rows[0][7]
+    );
+    Ok(())
+}

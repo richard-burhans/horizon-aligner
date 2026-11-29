@@ -88,13 +88,14 @@ pub(super) fn try_diagonal_fast_path(
     min_block_bits: f64,
     params: &HmmParams,
     min_post_prob: f64,
+    eligible_gc: Option<(f64, f64)>,
 ) -> Option<GapResult> {
     const WIN: usize = 24;
     let n = seq_x.len();
     if n != seq_y.len() || n < 16 || min_post_prob > 0.90 || !min_block_bits.is_finite() {
         return None;
     }
-    let (gc_x, gc_y) = is_fast_path_eligible(seq_x, seq_y, params)?;
+    let (gc_x, gc_y) = eligible_gc?;
     let scores = fast_path_scores(gc_x, gc_y, params);
     let mut matches = 0usize;
     let mut emit_sum = 0.0_f64;
@@ -147,6 +148,7 @@ pub(super) fn try_diagonal_fast_path(
 }
 
 #[allow(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
@@ -160,10 +162,12 @@ pub(super) fn try_banded_viterbi_fast_path(
     min_block_bits: f64,
     params: &HmmParams,
     min_post_prob: f64,
+    eligible_gc: Option<(f64, f64)>,
     scratch: &mut DpScratch,
 ) -> Option<GapResult> {
     const WIN: usize = 24;
     const NEG: f32 = -1.0e20;
+    const MAX_VIT_STRIDE: usize = 33; // max bw = 12 + 4 = 16 -> stride = 2*16 + 1 = 33
 
     let n = seq_x.len();
     let m = seq_y.len();
@@ -181,7 +185,7 @@ pub(super) fn try_banded_viterbi_fast_path(
     if band_w < bw {
         return None;
     }
-    let (gc_x, gc_y) = is_fast_path_eligible(seq_x, seq_y, params)?;
+    let (gc_x, gc_y) = eligible_gc?;
     let scores = fast_path_scores(gc_x, gc_y, params);
     let at_match = scores.at_match as f32;
     let gc_match = scores.gc_match as f32;
@@ -191,46 +195,57 @@ pub(super) fn try_banded_viterbi_fast_path(
     let gap_open = scores.gap_open as f32;
     let gap_ext = scores.gap_extend as f32;
     let layout = super::dp::BandLayout::new(n, m, bw)?;
-
-    if !prepare_grid(&mut scratch.vit_m, layout.total, NEG)
-        || !prepare_grid(&mut scratch.vit_x, layout.total, NEG)
-        || !prepare_grid(&mut scratch.vit_y, layout.total, NEG)
-        || !prepare_grid(&mut scratch.vit_trace, layout.total, 0)
-    {
+    let stride = layout.stride;
+    if stride > MAX_VIT_STRIDE {
         return None;
     }
-    let dp_m = &mut scratch.vit_m;
-    let dp_x = &mut scratch.vit_x;
-    let dp_y = &mut scratch.vit_y;
+
+    if !prepare_grid(&mut scratch.vit_trace, layout.total, 0) {
+        return None;
+    }
     let trace = &mut scratch.vit_trace;
     let slot = |i: usize, j: usize| layout.slot(i, j);
 
-    let s0 = slot(0, 0)?;
-    dp_m[s0] = 0.0;
+    // L1-resident two-row rolling Viterbi score buffers (eliminate 3 full n*stride f32 grids
+    // and hoist band_center out of the inner j loop to remove 4x 128-bit divisions per cell).
+    let mut prev_m = [NEG; MAX_VIT_STRIDE];
+    let mut prev_x = [NEG; MAX_VIT_STRIDE];
+    let mut prev_y = [NEG; MAX_VIT_STRIDE];
+    let mut cur_m = [NEG; MAX_VIT_STRIDE];
+    let mut cur_x = [NEG; MAX_VIT_STRIDE];
+    let mut cur_y = [NEG; MAX_VIT_STRIDE];
+
+    prev_m[bw] = 0.0;
     for j in 1..=bw.min(m) {
-        if let Some(s) = slot(0, j) {
-            dp_y[s] = gap_open + (j as f32 - 1.0) * gap_ext;
-            let y_pred = if j > 1 { 2u8 } else { 0u8 };
-            trace[s] = 2 | (y_pred << 6);
-        }
-    }
-    for i in 1..=bw.min(n) {
-        if let Some(s) = slot(i, 0) {
-            dp_x[s] = gap_open + (i as f32 - 1.0) * gap_ext;
-            let x_pred = u8::from(i > 1);
-            trace[s] = 1 | (x_pred << 4);
-        }
+        let col = bw + j;
+        prev_y[col] = gap_open + (j as f32 - 1.0) * gap_ext;
+        let y_pred = if j > 1 { 2u8 } else { 0u8 };
+        trace[col] = 2 | (y_pred << 6);
     }
 
+    let mut prev_center = 0usize;
     for i in 1..=n {
+        cur_m[..stride].fill(NEG);
+        cur_x[..stride].fill(NEG);
+        cur_y[..stride].fill(NEG);
+
         let bx = base_to_idx_fast(seq_x[i - 1]);
         let center = band_center(i, m, n);
+        let shift = (center as isize) - (prev_center as isize);
+        let row_off = i * stride;
+
+        if i <= bw && center <= bw {
+            let col0 = bw - center;
+            cur_x[col0] = gap_open + (i as f32 - 1.0) * gap_ext;
+            let x_pred = u8::from(i > 1);
+            trace[row_off + col0] = 1 | (x_pred << 4);
+        }
+
         let j_lo = center.saturating_sub(bw).max(1);
         let j_hi = (center + bw).min(m);
-        for j in j_lo..=j_hi {
-            let Some(cur) = slot(i, j) else {
-                continue;
-            };
+        let col_lo = ((j_lo as isize) - (center as isize) + (bw as isize)) as usize;
+
+        for (col, j) in (col_lo..).zip(j_lo..=j_hi) {
             let by = base_to_idx_fast(seq_y[j - 1]);
             let emit = if bx < 4 && by < 4 {
                 if bx == by {
@@ -246,11 +261,15 @@ pub(super) fn try_banded_viterbi_fast_path(
                 0.0
             };
 
+            let up_col = (col as isize) + shift;
+            let diag_col = up_col - 1;
+
             let mut m_pred = 0u8;
-            if let Some(prev) = slot(i - 1, j - 1) {
-                let pm = dp_m[prev] + stay_match;
-                let px = dp_x[prev] + leave_gap;
-                let py = dp_y[prev] + leave_gap;
+            if diag_col >= 0 && (diag_col as usize) < stride {
+                let dc = diag_col as usize;
+                let pm = prev_m[dc] + stay_match;
+                let px = prev_x[dc] + leave_gap;
+                let py = prev_y[dc] + leave_gap;
                 let (best_prev, pred) = if pm >= px && pm >= py {
                     (pm, 0u8)
                 } else if px >= py {
@@ -258,37 +277,39 @@ pub(super) fn try_banded_viterbi_fast_path(
                 } else {
                     (py, 2u8)
                 };
-                dp_m[cur] = best_prev + emit;
+                cur_m[col] = best_prev + emit;
                 m_pred = pred;
             }
             let mut x_pred = 0u8;
-            if let Some(up) = slot(i - 1, j) {
-                let from_m = dp_m[up] + gap_open;
-                let from_x = dp_x[up] + gap_ext;
+            if up_col >= 0 && (up_col as usize) < stride {
+                let uc = up_col as usize;
+                let from_m = prev_m[uc] + gap_open;
+                let from_x = prev_x[uc] + gap_ext;
                 if from_m >= from_x {
-                    dp_x[cur] = from_m;
+                    cur_x[col] = from_m;
                     x_pred = 0;
                 } else {
-                    dp_x[cur] = from_x;
+                    cur_x[col] = from_x;
                     x_pred = 1;
                 }
             }
             let mut y_pred = 0u8;
-            if let Some(left) = slot(i, j - 1) {
-                let from_m = dp_m[left] + gap_open;
-                let from_y = dp_y[left] + gap_ext;
+            if col > 0 {
+                let lc = col - 1;
+                let from_m = cur_m[lc] + gap_open;
+                let from_y = cur_y[lc] + gap_ext;
                 if from_m >= from_y {
-                    dp_y[cur] = from_m;
+                    cur_y[col] = from_m;
                     y_pred = 0;
                 } else {
-                    dp_y[cur] = from_y;
+                    cur_y[col] = from_y;
                     y_pred = 2;
                 }
             }
 
-            let m_val = dp_m[cur];
-            let x_val = dp_x[cur];
-            let y_val = dp_y[cur];
+            let m_val = cur_m[col];
+            let x_val = cur_x[col];
+            let y_val = cur_y[col];
             let win = if m_val >= x_val && m_val >= y_val {
                 0u8
             } else if x_val >= y_val {
@@ -297,12 +318,18 @@ pub(super) fn try_banded_viterbi_fast_path(
                 2u8
             };
             // Pack winning state + per-state predecessors: bits 0..2=win, 2..4=m_pred, 4..6=x_pred, 6..8=y_pred.
-            trace[cur] = win | (m_pred << 2) | (x_pred << 4) | (y_pred << 6);
+            trace[row_off + col] = win | (m_pred << 2) | (x_pred << 4) | (y_pred << 6);
         }
+
+        std::mem::swap(&mut prev_m, &mut cur_m);
+        std::mem::swap(&mut prev_x, &mut cur_x);
+        std::mem::swap(&mut prev_y, &mut cur_y);
+        prev_center = center;
     }
 
     let s_end = slot(n, m)?;
-    let end_score = dp_m[s_end].max(dp_x[s_end]).max(dp_y[s_end]);
+    let end_col = s_end - n * stride;
+    let end_score = prev_m[end_col].max(prev_x[end_col]).max(prev_y[end_col]);
     if !end_score.is_finite() || f64::from(end_score) < min_block_bits + 4.0 {
         return None;
     }
@@ -430,13 +457,15 @@ mod tests {
         let mut x_del = b"CCG".to_vec();
         x_del.extend_from_slice(base);
         let mut scratch = DpScratch::default();
+        let params = HmmParams::default();
         let res_del = try_banded_viterbi_fast_path(
             &x_del,
             base,
             16,
             10.0,
-            &HmmParams::default(),
+            &params,
             0.15,
+            is_fast_path_eligible(&x_del, base, &params),
             &mut scratch,
         )
         .expect("leading deletion of len 3 must succeed in banded Viterbi fast path");
@@ -450,8 +479,9 @@ mod tests {
             &y_ins,
             16,
             10.0,
-            &HmmParams::default(),
+            &params,
             0.15,
+            is_fast_path_eligible(base, &y_ins, &params),
             &mut scratch,
         )
         .expect("leading insertion of len 3 must succeed in banded Viterbi fast path");
