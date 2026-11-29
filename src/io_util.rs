@@ -544,6 +544,63 @@ impl Drop for AtomicTempFile {
     }
 }
 
+/// Zero-dependency cursor over CLI argument slices replacing manual `i += 2` loops and duplicate
+/// `next_arg_val` helpers across Horizon CLI binaries.
+pub struct ArgCursor<'a> {
+    args: &'a [String],
+    pos: usize,
+}
+
+impl<'a> ArgCursor<'a> {
+    /// Construct a cursor positioned at index `0` of `args`.
+    #[must_use]
+    pub const fn new(args: &'a [String]) -> Self {
+        Self { args, pos: 0 }
+    }
+
+    /// Consume and return the next CLI token, or `None` when exhausted.
+    pub fn next_flag(&mut self) -> Option<&'a str> {
+        let s = self.args.get(self.pos)?;
+        self.pos += 1;
+        Some(s.as_str())
+    }
+
+    /// Consume the value following `flag`, returning an error if missing.
+    ///
+    /// # Errors
+    /// Returns an error if no argument remains for `flag`.
+    pub fn value(&mut self, flag: &str) -> Result<&'a str> {
+        let s = self
+            .args
+            .get(self.pos)
+            .with_context(|| format!("missing value for {flag}"))?;
+        self.pos += 1;
+        Ok(s.as_str())
+    }
+
+    /// Consume the value following `flag` as an owned `String`.
+    ///
+    /// # Errors
+    /// Returns an error if no argument remains for `flag`.
+    pub fn owned(&mut self, flag: &str) -> Result<String> {
+        self.value(flag).map(str::to_owned)
+    }
+
+    /// Consume and parse the value following `flag` into `T`.
+    ///
+    /// # Errors
+    /// Returns an error if the value is missing or fails `FromStr::from_str`.
+    pub fn parse<T>(&mut self, flag: &str) -> Result<T>
+    where
+        T: std::str::FromStr,
+        T::Err: std::error::Error + Send + Sync + 'static,
+    {
+        self.value(flag)?
+            .parse::<T>()
+            .with_context(|| format!("parsing {flag}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -642,5 +699,31 @@ mod tests {
         let n = read_bounded_line(&mut cursor_ok, &mut buf, 4, "test").expect("fits");
         assert_eq!(n, 4);
         assert_eq!(buf, "abc\n");
+    }
+
+    #[test]
+    fn arg_cursor_parses_flags_and_reports_missing_or_bad_values() {
+        let args: Vec<String> = [
+            "--out",
+            "a.paf",
+            "--threads",
+            "4",
+            "--bad",
+            "nope",
+            "--dangling",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let mut cur = ArgCursor::new(&args);
+        assert_eq!(cur.next_flag(), Some("--out"));
+        assert_eq!(cur.owned("--out").expect("out"), "a.paf");
+        assert_eq!(cur.next_flag(), Some("--threads"));
+        assert_eq!(cur.parse::<usize>("--threads").expect("threads"), 4);
+        assert_eq!(cur.next_flag(), Some("--bad"));
+        assert!(cur.parse::<usize>("--bad").is_err());
+        assert_eq!(cur.next_flag(), Some("--dangling"));
+        assert!(cur.value("--dangling").is_err());
+        assert_eq!(cur.next_flag(), None);
     }
 }

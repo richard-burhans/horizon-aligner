@@ -2,9 +2,10 @@
 
 mod engine;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use engine::{CleanConfig, clean_gfa};
 use horizon_aligner::gfa::{SpoolableGfaInput, open_output_writer};
+use horizon_aligner::io_util::ArgCursor;
 use std::env;
 use std::time::Instant;
 
@@ -27,9 +28,9 @@ fn parse_cli_args() -> Result<Option<CliOptions>> {
     let mut min_haplotypes = 0usize;
     let mut clip_bubbles_bp = 0usize;
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
+    let mut cur = ArgCursor::new(&args);
+    while let Some(flag) = cur.next_flag() {
+        match flag {
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(None);
@@ -38,57 +39,29 @@ fn parse_cli_args() -> Result<Option<CliOptions>> {
                 println!("horizon_clean {}", env!("CARGO_PKG_VERSION"));
                 return Ok(None);
             }
-            "--gfa" | "-i" => {
-                gfa_path = Some(args.get(i + 1).context("missing value for --gfa")?.clone());
-                i += 2;
-            }
-            "--out" | "-o" => {
-                out_path = Some(args.get(i + 1).context("missing value for --out")?.clone());
-                i += 2;
-            }
+            "--gfa" | "-i" => gfa_path = Some(cur.owned("--gfa")?),
+            "--out" | "-o" => out_path = Some(cur.owned("--out")?),
             "-t" | "--threads" => {
-                threads = Some(horizon_aligner::parse_threads_arg(
-                    args.get(i + 1).context("missing value for --threads")?,
-                )?);
-                i += 2;
+                threads = Some(horizon_aligner::parse_threads_arg(cur.value("--threads")?)?);
             }
             "--flank" => {
-                let val = args.get(i + 1).context("missing value for --flank")?;
-                flank_bp = val.parse().context("parsing --flank")?;
+                flank_bp = cur.parse("--flank")?;
                 anyhow::ensure!(
                     flank_bp >= 12,
                     "--flank must be at least 12 bp (got {flank_bp})"
                 );
-                i += 2;
             }
             "--min-cp-bits" => {
-                let val = args.get(i + 1).context("missing value for --min-cp-bits")?;
-                min_cp_bits = val.parse().context("parsing --min-cp-bits")?;
+                min_cp_bits = cur.parse("--min-cp-bits")?;
                 anyhow::ensure!(
                     min_cp_bits.is_finite() && min_cp_bits >= 0.0,
                     "--min-cp-bits must be a finite non-negative number (got {min_cp_bits})"
                 );
-                i += 2;
             }
-            "--prune-unsupported" => {
-                prune_unsupported = true;
-                i += 1;
-            }
-            "--min-haplotypes" => {
-                let val = args
-                    .get(i + 1)
-                    .context("missing value for --min-haplotypes")?;
-                min_haplotypes = val.parse().context("parsing --min-haplotypes")?;
-                i += 2;
-            }
-            "--clip-bubbles-bp" => {
-                let val = args
-                    .get(i + 1)
-                    .context("missing value for --clip-bubbles-bp")?;
-                clip_bubbles_bp = val.parse().context("parsing --clip-bubbles-bp")?;
-                i += 2;
-            }
-            _ => bail!("unknown argument '{}'", args[i]),
+            "--prune-unsupported" => prune_unsupported = true,
+            "--min-haplotypes" => min_haplotypes = cur.parse("--min-haplotypes")?,
+            "--clip-bubbles-bp" => clip_bubbles_bp = cur.parse("--clip-bubbles-bp")?,
+            other => bail!("unknown argument '{other}'"),
         }
     }
 

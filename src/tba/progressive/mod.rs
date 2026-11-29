@@ -15,8 +15,8 @@ mod hal_build;
 use crate::hal::HalAlignment;
 use crate::mdl::{AlignConfig, align_contig_pair_runs};
 use crate::seeding::{
-    ContigIndex, adaptive_top_k_for_fragmentation, prepare_contig_index_owned, select_top_k_pairs,
-    shared_seed_count,
+    ContigIndex, adaptive_top_k_for_fragmentation, prepare_contig_index_owned,
+    schedule_contig_pairs,
 };
 pub use ancestral::{
     AncestralBranchLengths, reconstruct_ancestral_contigs, reconstruct_ancestral_contigs_transducer,
@@ -225,23 +225,7 @@ fn align_subproblem_pair(
     };
     let pair_cfg = cfg.clone();
     let eff_top_k = adaptive_top_k_for_fragmentation(top_k, idx_a, idx_b);
-    let top_mask = (eff_top_k > 0 && min_shared_seeds > 0)
-        .then(|| select_top_k_pairs(idx_a, idx_b, eff_top_k, min_shared_seeds));
-    let mut contig_pairs = Vec::new();
-    for xi in 0..idx_a.len() {
-        for yi in 0..idx_b.len() {
-            let keep = if min_shared_seeds == 0 {
-                true
-            } else if let Some(mask) = &top_mask {
-                mask[xi][yi]
-            } else {
-                shared_seed_count(&idx_a[xi].1, &idx_b[yi].1) >= min_shared_seeds
-            };
-            if keep {
-                contig_pairs.push((xi, yi));
-            }
-        }
-    }
+    let contig_pairs = schedule_contig_pairs(idx_a, idx_b, eff_top_k, min_shared_seeds);
     let chunks: Vec<Vec<PairwiseTbaBlock>> = contig_pairs
         .par_iter()
         .map(|&(xi, yi)| {

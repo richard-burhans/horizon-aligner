@@ -13,8 +13,8 @@ use horizon_aligner::tba::{
 use horizon_aligner::{
     AlignConfig, ContigIndex, MAF_HEADER, ProgressLogger, TantanConfig,
     adaptive_top_k_for_fragmentation, align_contig_pair_runs, format_maf_blocks_runs,
-    merge_contig_sketches, prepare_contig_index_owned, read_fasta_contigs, select_top_k_pairs,
-    shared_seed_count, sketch_jaccard, strip_maf_header, tantan_softmask_in_place,
+    merge_contig_sketches, prepare_contig_index_owned, read_fasta_contigs, schedule_contig_pairs,
+    sketch_jaccard, strip_maf_header, tantan_softmask_in_place,
 };
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -109,21 +109,7 @@ pub(crate) fn align_species_pair_direct(
 ) -> Result<Vec<PairwiseTbaBlock>> {
     let min_shared_seeds = 8usize;
     let eff_top_k = adaptive_top_k_for_fragmentation(top_k, &sp_a.1, &sp_b.1);
-    let top_mask =
-        (eff_top_k > 0).then(|| select_top_k_pairs(&sp_a.1, &sp_b.1, eff_top_k, min_shared_seeds));
-    let mut contig_pairs = Vec::new();
-    for xi in 0..sp_a.1.len() {
-        for yi in 0..sp_b.1.len() {
-            let keep = if let Some(mask) = &top_mask {
-                mask[xi][yi]
-            } else {
-                shared_seed_count(&sp_a.1[xi].1, &sp_b.1[yi].1) >= min_shared_seeds
-            };
-            if keep {
-                contig_pairs.push((xi, yi));
-            }
-        }
-    }
+    let contig_pairs = schedule_contig_pairs(&sp_a.1, &sp_b.1, eff_top_k, min_shared_seeds);
     let want_maf = emit_maf_path.is_some();
     let run_one = |&(xi, yi): &(usize, usize)| -> Result<(Vec<PairwiseTbaBlock>, Option<String>)> {
         let (nx, ix) = &sp_a.1[xi];

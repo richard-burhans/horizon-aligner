@@ -17,6 +17,55 @@ pub(crate) struct FlatSeedIndex {
     bucket_shift: u8,
 }
 
+/// Sort `(key, pos)` pairs in place using an 8-bit MSB American-flag radix partition followed by
+/// L2-cache-resident per-bucket `sort_unstable`, avoiding extra heap buffers and DRAM cache misses
+/// on multi-megabase contigs while producing bit-for-bit identical order to `pairs.sort_unstable()`.
+fn radix_sort_pairs_in_place(pairs: &mut [(u64, u32)], max_key: u64) {
+    if pairs.len() < 16_384 || max_key == 0 {
+        pairs.sort_unstable();
+        return;
+    }
+    let max_bits = 64 - max_key.leading_zeros();
+    let shift = max_bits.saturating_sub(8);
+    let bucket_of = |k: u64| -> usize { usize::try_from((k >> shift) & 0xFF).unwrap_or(0) };
+
+    let mut counts = [0usize; 256];
+    for &(k, _) in pairs.iter() {
+        counts[bucket_of(k)] += 1;
+    }
+    let mut start = [0usize; 256];
+    let mut end = [0usize; 256];
+    let mut off = 0usize;
+    for b in 0..256 {
+        start[b] = off;
+        off += counts[b];
+        end[b] = off;
+    }
+
+    let mut cursor = start;
+    for b in 0..256 {
+        while cursor[b] < end[b] {
+            let idx = cursor[b];
+            let tb = bucket_of(pairs[idx].0);
+            if tb == b {
+                cursor[b] += 1;
+            } else {
+                let dst = cursor[tb];
+                pairs.swap(idx, dst);
+                cursor[tb] += 1;
+            }
+        }
+    }
+
+    for b in 0..256 {
+        let lo = start[b];
+        let hi = end[b];
+        if hi - lo > 1 {
+            pairs[lo..hi].sort_unstable();
+        }
+    }
+}
+
 impl FlatSeedIndex {
     #[allow(clippy::too_many_lines)]
     pub(crate) fn build_with_sdust(
@@ -54,6 +103,7 @@ impl FlatSeedIndex {
         let rev_offsets: Vec<usize> = offsets.iter().map(|&o| span - 1 - o).collect();
         let mut pairs: Vec<(u64, u32)> = Vec::with_capacity((seq.len() - span + 1).min(1 << 24));
 
+        let mut max_key = 0u64;
         for i in 0..=(seq.len() - span) {
             if super::is_masked_window(seq, sdust, i, span) {
                 continue;
@@ -64,11 +114,15 @@ impl FlatSeedIndex {
             else {
                 continue;
             };
+            let key = fwd.min(rc);
+            if key > max_key {
+                max_key = key;
+            }
             #[allow(clippy::cast_possible_truncation)]
-            pairs.push((fwd.min(rc), i as u32));
+            pairs.push((key, i as u32));
         }
 
-        pairs.sort_unstable();
+        radix_sort_pairs_in_place(&mut pairs, max_key);
 
         // Compact out over-represented seeds (> max_occ) in place before splitting SoA vectors so
         // `keys` and `pos` allocate exact final capacity without `shrink_to_fit()` reallocation.
@@ -408,5 +462,27 @@ mod tests {
         assert_eq!(fwd_sb.len(), fwd_bs.len());
         assert_eq!(rc_sb.len(), rc_bs.len());
         assert!(fwd_sb.iter().any(|&(x, y)| x + 500 == y));
+    }
+
+    #[test]
+    fn radix_sort_pairs_in_place_matches_std_sort_with_duplicates_and_skew() {
+        let mut s: u64 = 0x1234_5678_9ABC_DEF0;
+        let mut pairs: Vec<(u64, u32)> = Vec::with_capacity(20_000);
+        let mut max_key = 0u64;
+        for i in 0..20_000u32 {
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            // Mix wide 30-bit keys, heavy duplicate bucket, and zero keys.
+            let k = match i % 7 {
+                0 => 0,
+                1 => 42,
+                _ => s & ((1u64 << 30) - 1),
+            };
+            max_key = max_key.max(k);
+            pairs.push((k, i));
+        }
+        let mut expected = pairs.clone();
+        expected.sort_unstable();
+        radix_sort_pairs_in_place(&mut pairs, max_key);
+        assert_eq!(pairs, expected);
     }
 }

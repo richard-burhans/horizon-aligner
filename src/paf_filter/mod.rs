@@ -13,6 +13,7 @@ use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
+mod fast_counts;
 mod net;
 pub use net::{net_top_k_records, net_top_k_records_with_mode};
 
@@ -162,6 +163,17 @@ static COUNTS_ONLY_BITS: std::sync::OnceLock<(f64, f64)> = std::sync::OnceLock::
 /// Score a PAF record using only its match/length/CIGAR counts (sequence-free mode).
 #[must_use]
 pub fn score_from_counts_only(rec: &PafRecord, threshold_bits: f64) -> ScoreResult {
+    score_counts_only_raw(rec.matches, rec.aln_len, rec.cigar(), threshold_bits)
+}
+
+/// Core counts-only scorer operating directly on borrowed CIGAR slices without allocating a `PafRecord`.
+#[must_use]
+pub(super) fn score_counts_only_raw(
+    matches: usize,
+    aln_len: usize,
+    cigar: Option<&str>,
+    threshold_bits: f64,
+) -> ScoreResult {
     let mut eq_bp = 0usize;
     let mut diff_bp = 0usize;
     let mut gap_opens = 0usize;
@@ -169,10 +181,10 @@ pub fn score_from_counts_only(rec: &PafRecord, threshold_bits: f64) -> ScoreResu
     let mut gap_bp = 0usize;
     let mut ref_skip_bp = 0usize;
 
-    if let Some(cigar_iter) = rec.cigar_ops() {
+    if let Some(cigar_str) = cigar {
         let mut valid = true;
         let mut has_match_op = false;
-        for op_res in cigar_iter {
+        for op_res in crate::paf::CigarIter::new(cigar_str) {
             let Ok(op) = op_res else {
                 valid = false;
                 break;
@@ -219,19 +231,18 @@ pub fn score_from_counts_only(rec: &PafRecord, threshold_bits: f64) -> ScoreResu
         if !valid {
             gap_opens = 0;
             gap_ext_bp = 0;
-            eq_bp = rec.matches;
-            diff_bp = rec.aln_len.saturating_sub(rec.matches);
+            eq_bp = matches;
+            diff_bp = aln_len.saturating_sub(matches);
         } else if has_match_op || (eq_bp == 0 && diff_bp == 0) {
-            eq_bp = rec.matches;
-            diff_bp = rec
-                .aln_len
-                .saturating_sub(rec.matches)
+            eq_bp = matches;
+            diff_bp = aln_len
+                .saturating_sub(matches)
                 .saturating_sub(gap_bp)
                 .saturating_sub(ref_skip_bp);
         }
     } else {
-        eq_bp = rec.matches;
-        diff_bp = rec.aln_len.saturating_sub(rec.matches);
+        eq_bp = matches;
+        diff_bp = aln_len.saturating_sub(matches);
     }
 
     let &(match_gain, mismatch_cost) = COUNTS_ONLY_BITS.get_or_init(|| {
@@ -570,12 +581,16 @@ pub fn score_paf_record_with_floor<S: std::hash::BuildHasher>(
     }
 }
 
-fn base_floor_for_record(rec: &PafRecord) -> f64 {
+pub(super) fn base_floor_from_lens(qlen: usize, tlen: usize) -> f64 {
     #[allow(clippy::cast_precision_loss)]
-    let search_space_bits = ((rec.qlen.max(1) as f64) * (rec.tlen.max(1) as f64))
+    let search_space_bits = ((qlen.max(1) as f64) * (tlen.max(1) as f64))
         .log2()
         .max(10.0);
     (KARLIN_MDL_COEFF * search_space_bits).max(10.0)
+}
+
+fn base_floor_for_record(rec: &PafRecord) -> f64 {
+    base_floor_from_lens(rec.qlen, rec.tlen)
 }
 
 type CrcCache = HashMap<String, HashMap<String, f64>>;
@@ -714,6 +729,9 @@ fn emit_or_buffer_paf_record(
 /// Returns an error if reading inputs or writing the filtered PAF fails.
 pub fn run_paf_filter(cfg: &PafFilterConfig) -> Result<PafFilterStats> {
     const BATCH_SIZE: usize = 1024;
+    if cfg.query_fa.is_none() && cfg.target_fa.is_none() {
+        return fast_counts::run_paf_filter_counts_only(cfg);
+    }
     let q_map = cfg.query_fa.as_deref().map(load_fasta_map).transpose()?;
     let same_fa = cfg.target_fa.is_some() && cfg.target_fa.as_deref() == cfg.query_fa.as_deref();
     let t_map = match cfg.target_fa.as_deref() {

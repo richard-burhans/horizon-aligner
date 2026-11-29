@@ -366,6 +366,36 @@ pub fn select_top_k_pairs(
     mask
 }
 
+/// Schedule `(target_idx, query_idx)` contig pairs to align, applying `select_top_k_pairs` when
+/// `top_k > 0 && min_shared_seeds > 0`, falling back to `shared_seed_count >= min_shared_seeds`
+/// when `top_k == 0`, or emitting all pairs when `min_shared_seeds == 0`.
+#[must_use]
+pub fn schedule_contig_pairs(
+    target_idx: &[(String, ContigIndex)],
+    query_idx: &[(String, ContigIndex)],
+    top_k: usize,
+    min_shared_seeds: usize,
+) -> Vec<(usize, usize)> {
+    let top_mask = (top_k > 0 && min_shared_seeds > 0)
+        .then(|| select_top_k_pairs(target_idx, query_idx, top_k, min_shared_seeds));
+    let mut pairs = Vec::new();
+    for xi in 0..target_idx.len() {
+        for yi in 0..query_idx.len() {
+            let keep = if min_shared_seeds == 0 {
+                true
+            } else if let Some(mask) = &top_mask {
+                mask[xi][yi]
+            } else {
+                shared_seed_count(&target_idx[xi].1, &query_idx[yi].1) >= min_shared_seeds
+            };
+            if keep {
+                pairs.push((xi, yi));
+            }
+        }
+    }
+    pairs
+}
+
 /// Select up to `top_k` query contigs for each borrowed target `ContigIndex` (strictly
 /// one-directional, bounded by `targets.len() * top_k`, zero index cloning).
 #[must_use]

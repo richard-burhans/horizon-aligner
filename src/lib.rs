@@ -67,8 +67,8 @@ pub use seeding::{
     UnitigOccurrence, adaptive_top_k_for_fragmentation, build_colored_cdbg, canonical_spaced_seeds,
     cluster_strand_lcbs, effective_contig_count, extract_cdbg_collinear_blocks, lis_chain,
     local_w9_subchain, merge_contig_sketches, prepare_contig_index, prepare_contig_index_owned,
-    select_auto_hinges_eisenstein, select_top_k_for_target_refs, select_top_k_pairs,
-    shared_seed_count, sketch_jaccard, tantan_mask, tantan_posterior_probs,
+    schedule_contig_pairs, select_auto_hinges_eisenstein, select_top_k_for_target_refs,
+    select_top_k_pairs, shared_seed_count, sketch_jaccard, tantan_mask, tantan_posterior_probs,
     tantan_softmask_in_place,
 };
 

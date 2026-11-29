@@ -7,12 +7,12 @@ use std::collections::{BTreeMap, HashMap};
 /// Disjoint coalesced interval union backed by a `BTreeMap<start, end>`, answering exact
 /// coverage queries (`max_occ == 1`) in `O(log I + k)` with zero scratch sorting.
 #[derive(Default)]
-struct CoalescedIntervals {
+pub(super) struct CoalescedIntervals {
     spans: BTreeMap<usize, usize>,
 }
 
 impl CoalescedIntervals {
-    fn covered_bp_at_least(&self, s: usize, e: usize, threshold: usize) -> bool {
+    pub(super) fn covered_bp_at_least(&self, s: usize, e: usize, threshold: usize) -> bool {
         if threshold == 0 {
             return true;
         }
@@ -39,7 +39,7 @@ impl CoalescedIntervals {
         false
     }
 
-    fn insert(&mut self, mut s: usize, mut e: usize) {
+    pub(super) fn insert(&mut self, mut s: usize, mut e: usize) {
         if e <= s {
             return;
         }
@@ -69,7 +69,7 @@ impl CoalescedIntervals {
 }
 
 #[derive(Default)]
-struct BinnedIntervals {
+pub(super) struct BinnedIntervals {
     ivs: Vec<(usize, usize)>,
     bins: HashMap<usize, Vec<usize>>,
     large_ivs: Vec<usize>,
@@ -93,7 +93,7 @@ impl BinnedIntervals {
         self.cur_stamp
     }
 
-    fn overlap_count(&mut self, s: usize, e: usize, max_occ: usize) -> usize {
+    pub(super) fn overlap_count(&mut self, s: usize, e: usize, max_occ: usize) -> usize {
         let len = e.saturating_sub(s);
         if len == 0 {
             return usize::MAX;
@@ -145,7 +145,7 @@ impl BinnedIntervals {
         count
     }
 
-    fn insert(&mut self, s: usize, e: usize) {
+    pub(super) fn insert(&mut self, s: usize, e: usize) {
         if e <= s {
             return;
         }
@@ -194,18 +194,27 @@ fn paf_tie_key(
 pub(super) type ScoredPafVec = Vec<(PafRecord, ScoreResult)>;
 
 #[allow(clippy::cast_precision_loss)]
-fn net_rank_score(rec: &PafRecord, res: &ScoreResult, mode: NetScoreMode) -> f64 {
+pub(super) fn net_rank_score_fields(
+    aln_len: usize,
+    matches: usize,
+    mdl_bits: f64,
+    mode: NetScoreMode,
+) -> f64 {
     match mode {
-        NetScoreMode::Mdl => res.mdl_bits,
+        NetScoreMode::Mdl => mdl_bits,
         NetScoreMode::LogLengthAni => {
-            let aln_len = rec.aln_len.max(1) as f64;
-            let ani = (rec.matches.min(rec.aln_len) as f64 / aln_len).clamp(0.0, 1.0);
-            let eff_len = rec.aln_len.max(2) as f64;
+            let aln_len_f = aln_len.max(1) as f64;
+            let ani = (matches.min(aln_len) as f64 / aln_len_f).clamp(0.0, 1.0);
+            let eff_len = aln_len.max(2) as f64;
             // Identity-weighted sublinear-length ranking matching sweepga's `log-length-ani`,
             // ensuring high-identity orthologs outrank longer low-identity palindromes.
             ani * ani * eff_len.ln()
         }
     }
+}
+
+fn net_rank_score(rec: &PafRecord, res: &ScoreResult, mode: NetScoreMode) -> f64 {
+    net_rank_score_fields(rec.aln_len, rec.matches, res.mdl_bits, mode)
 }
 
 fn single_axis_pass(

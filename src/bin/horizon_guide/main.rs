@@ -6,8 +6,8 @@ use hal_export::{HalBlock, HalMultiBlock, export_guide_hal, runs_to_hal_blocks};
 use horizon_aligner::{
     AlignConfig, ContigIndex, PairSchedule, ProgressLogger, adaptive_top_k_for_fragmentation,
     align_contig_pair_runs, format_maf_blocks_runs, init_rayon_threads, merge_contig_sketches,
-    parse_species_fasta_spec, parse_threads_arg, select_top_k_pairs, shared_seed_count,
-    sketch_jaccard, validate_species_name,
+    parse_species_fasta_spec, parse_threads_arg, schedule_contig_pairs, sketch_jaccard,
+    validate_species_name,
 };
 use rayon::prelude::*;
 use rescue::run_progressive_sister_rescue;
@@ -226,24 +226,10 @@ fn schedule_hinge_jobs(
         .flat_map(|&sp_i| {
             let qry_indices = &indexed[sp_i].1;
             let eff_top_k = adaptive_top_k_for_fragmentation(top_k, hinge_indices, qry_indices);
-            let top_mask = (eff_top_k > 0).then(|| {
-                select_top_k_pairs(hinge_indices, qry_indices, eff_top_k, MIN_SHARED_SEEDS)
-            });
-            let mut sp_jobs = Vec::new();
-            for xi in 0..hinge_indices.len() {
-                for yi in 0..qry_indices.len() {
-                    let keep = if let Some(mask) = &top_mask {
-                        mask[xi][yi]
-                    } else {
-                        shared_seed_count(&hinge_indices[xi].1, &qry_indices[yi].1)
-                            >= MIN_SHARED_SEEDS
-                    };
-                    if keep {
-                        sp_jobs.push((sp_i, xi, yi));
-                    }
-                }
-            }
-            sp_jobs
+            schedule_contig_pairs(hinge_indices, qry_indices, eff_top_k, MIN_SHARED_SEEDS)
+                .into_iter()
+                .map(|(xi, yi)| (sp_i, xi, yi))
+                .collect::<Vec<_>>()
         })
         .collect();
     (query_species_indices, all_jobs)
@@ -429,21 +415,8 @@ fn run_streaming_alignments(
             species_sketches[sp_i] = merge_contig_sketches(qry_indices, HINGE_SKETCH_K);
         }
         let eff_top_k = adaptive_top_k_for_fragmentation(cli.top_k, hinge_indices, qry_indices);
-        let top_mask = (eff_top_k > 0)
-            .then(|| select_top_k_pairs(hinge_indices, qry_indices, eff_top_k, MIN_SHARED_SEEDS));
-        let mut sp_jobs = Vec::new();
-        for xi in 0..hinge_indices.len() {
-            for yi in 0..qry_indices.len() {
-                let keep = if let Some(mask) = &top_mask {
-                    mask[xi][yi]
-                } else {
-                    shared_seed_count(&hinge_indices[xi].1, &qry_indices[yi].1) >= MIN_SHARED_SEEDS
-                };
-                if keep {
-                    sp_jobs.push((xi, yi));
-                }
-            }
-        }
+        let sp_jobs =
+            schedule_contig_pairs(hinge_indices, qry_indices, eff_top_k, MIN_SHARED_SEEDS);
         let n_jobs = sp_jobs.len();
         let job_results: Vec<(String, Vec<HalBlock>)> = sp_jobs
             .par_iter()

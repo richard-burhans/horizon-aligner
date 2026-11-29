@@ -10,7 +10,7 @@ use horizon_aligner::{
     estimate_dag_hmm_params, format_gfa_blocks_runs, format_gfa_paralog_tags,
     format_gfa_summary_runs, init_rayon_threads, net_one_to_one_runs_scored, parse_threads_arg,
     prepare_contig_index_owned, prune_resolved_dup_clusters, read_fasta_contigs,
-    resolve_alignment_duplications_mdl, select_top_k_pairs, shared_seed_count, strip_maf_header,
+    resolve_alignment_duplications_mdl, schedule_contig_pairs, strip_maf_header,
     tantan_softmask_in_place, train_asymmetric_pair_params,
 };
 use rayon::prelude::*;
@@ -453,24 +453,11 @@ fn run_pairwise_wga(cli: &CliArgs) -> Result<()> {
         .context("creating PAF output")?;
 
     let eff_top_k = adaptive_top_k_for_fragmentation(cli.top_k, &idx_x, &idx_y);
-    let allowed = (eff_top_k > 0)
-        .then(|| select_top_k_pairs(&idx_x, &idx_y, eff_top_k, cli.min_shared_seeds));
-
-    let mut candidate_pairs: Vec<(usize, usize)> = Vec::new();
-    for (x_i, (_, ix)) in idx_x.iter().enumerate() {
-        for (y_i, (_, iy)) in idx_y.iter().enumerate() {
-            if let Some(mask) = allowed.as_ref() {
-                if !mask[x_i][y_i] {
-                    pruned_pairs += 1;
-                    continue;
-                }
-            } else if shared_seed_count(ix, iy) < cli.min_shared_seeds {
-                pruned_pairs += 1;
-                continue;
-            }
-            candidate_pairs.push((x_i, y_i));
-        }
-    }
+    let candidate_pairs = schedule_contig_pairs(&idx_x, &idx_y, eff_top_k, cli.min_shared_seeds);
+    pruned_pairs += idx_x
+        .len()
+        .saturating_mul(idx_y.len())
+        .saturating_sub(candidate_pairs.len());
 
     let mut aligned_results: Vec<(usize, usize, horizon_aligner::RunAlignment)> = candidate_pairs
         .into_par_iter()

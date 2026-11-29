@@ -8,7 +8,7 @@
 
 use anyhow::{Context, Result, bail};
 use horizon_aligner::hal::StreamingHalFile;
-use horizon_aligner::io_util::{open_text_reader, open_text_writer, read_bounded_line};
+use horizon_aligner::io_util::{ArgCursor, open_text_reader, open_text_writer, read_bounded_line};
 use horizon_aligner::tba::{TbaBlock, TbaRow, VariationGfaBuilder};
 use std::collections::HashSet;
 use std::env;
@@ -25,22 +25,13 @@ usage:
   horizon_hal to-maf <file.hal> --ref <genome> [--seq <name>] [--start <N>] [--length <N>] [--targets <g1,g2,...>] [--out <out.maf[.gz]>] [--cache-chunks <N>]
   horizon_hal to-gfa <file.hal> --ref <genome> [--seq <name>] [--start <N>] [--length <N>] [--targets <g1,g2,...>] [--out <out.gfa[.gz]>] [--cache-chunks <N>]";
 
-fn next_val<'a>(args: &'a [String], i: usize, flag: &str) -> Result<&'a str> {
-    args.get(i + 1)
-        .map(String::as_str)
-        .with_context(|| format!("missing value for {flag}"))
-}
-
 fn cmd_stats(args: &[String]) -> Result<()> {
     let hal_path = args.first().context("stats requires <file.hal>")?;
     let mut chroms_genome: Option<String> = None;
-    let mut i = 1usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--chroms" => {
-                chroms_genome = Some(next_val(args, i, "--chroms")?.to_owned());
-                i += 2;
-            }
+    let mut cur = ArgCursor::new(&args[1..]);
+    while let Some(flag) = cur.next_flag() {
+        match flag {
+            "--chroms" => chroms_genome = Some(cur.owned("--chroms")?),
             other => bail!("unknown flag `{other}` for stats"),
         }
     }
@@ -83,33 +74,14 @@ fn cmd_liftover(args: &[String]) -> Result<()> {
     let mut out_path: Option<String> = None;
     let mut cache_chunks: Option<usize> = None;
 
-    let mut i = 1usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--src" => {
-                src_genome = Some(next_val(args, i, "--src")?.to_owned());
-                i += 2;
-            }
-            "--dst" => {
-                dst_genome = Some(next_val(args, i, "--dst")?.to_owned());
-                i += 2;
-            }
-            "--bed" => {
-                bed_path = Some(next_val(args, i, "--bed")?.to_owned());
-                i += 2;
-            }
-            "--out" | "-o" => {
-                out_path = Some(next_val(args, i, "--out")?.to_owned());
-                i += 2;
-            }
-            "--cache-chunks" => {
-                cache_chunks = Some(
-                    next_val(args, i, "--cache-chunks")?
-                        .parse()
-                        .context("parsing --cache-chunks")?,
-                );
-                i += 2;
-            }
+    let mut cur = ArgCursor::new(&args[1..]);
+    while let Some(flag) = cur.next_flag() {
+        match flag {
+            "--src" => src_genome = Some(cur.owned("--src")?),
+            "--dst" => dst_genome = Some(cur.owned("--dst")?),
+            "--bed" => bed_path = Some(cur.owned("--bed")?),
+            "--out" | "-o" => out_path = Some(cur.owned("--out")?),
+            "--cache-chunks" => cache_chunks = Some(cur.parse("--cache-chunks")?),
             other => bail!("unknown flag `{other}` for liftover"),
         }
     }
@@ -202,33 +174,15 @@ fn parse_project_args(args: &[String], subcmd: &str) -> Result<ProjectArgs> {
     let mut out_path: Option<String> = None;
     let mut cache_chunks: Option<usize> = None;
 
-    let mut i = 1usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--ref" => {
-                ref_genome = Some(next_val(args, i, "--ref")?.to_owned());
-                i += 2;
-            }
-            "--seq" => {
-                seq = Some(next_val(args, i, "--seq")?.to_owned());
-                i += 2;
-            }
-            "--start" => {
-                start = next_val(args, i, "--start")?
-                    .parse()
-                    .context("parsing --start")?;
-                i += 2;
-            }
-            "--length" => {
-                length = Some(
-                    next_val(args, i, "--length")?
-                        .parse()
-                        .context("parsing --length")?,
-                );
-                i += 2;
-            }
+    let mut cur = ArgCursor::new(&args[1..]);
+    while let Some(flag) = cur.next_flag() {
+        match flag {
+            "--ref" => ref_genome = Some(cur.owned("--ref")?),
+            "--seq" => seq = Some(cur.owned("--seq")?),
+            "--start" => start = cur.parse("--start")?,
+            "--length" => length = Some(cur.parse("--length")?),
             "--targets" => {
-                let raw = next_val(args, i, "--targets")?;
+                let raw = cur.value("--targets")?;
                 targets = Some(
                     raw.split(',')
                         .map(str::trim)
@@ -236,20 +190,9 @@ fn parse_project_args(args: &[String], subcmd: &str) -> Result<ProjectArgs> {
                         .map(ToOwned::to_owned)
                         .collect(),
                 );
-                i += 2;
             }
-            "--out" | "-o" => {
-                out_path = Some(next_val(args, i, "--out")?.to_owned());
-                i += 2;
-            }
-            "--cache-chunks" => {
-                cache_chunks = Some(
-                    next_val(args, i, "--cache-chunks")?
-                        .parse()
-                        .context("parsing --cache-chunks")?,
-                );
-                i += 2;
-            }
+            "--out" | "-o" => out_path = Some(cur.owned("--out")?),
+            "--cache-chunks" => cache_chunks = Some(cur.parse("--cache-chunks")?),
             other => bail!("unknown flag `{other}` for {subcmd}"),
         }
     }

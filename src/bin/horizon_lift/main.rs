@@ -4,7 +4,7 @@ mod chain;
 mod features;
 mod lift;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use chain::{ChainLiftConfig, run_chain_lift};
 use features::parse_features;
 use horizon_aligner::gfa::{SpoolableGfaInput, open_output_writer};
@@ -53,9 +53,9 @@ fn parse_args() -> Result<Option<LiftCliArgs>> {
     let mut bridge_bp = 0usize;
     let mut to_chroms: HashSet<String> = HashSet::new();
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
+    let mut cur = horizon_aligner::io_util::ArgCursor::new(&args);
+    while let Some(flag) = cur.next_flag() {
+        match flag {
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(None);
@@ -64,88 +64,48 @@ fn parse_args() -> Result<Option<LiftCliArgs>> {
                 println!("horizon_lift {}", env!("CARGO_PKG_VERSION"));
                 return Ok(None);
             }
-            "--gfa" => {
-                gfa_path = Some(args.get(i + 1).context("missing value for --gfa")?.clone());
-                i += 2;
-            }
-            "--chain" => {
-                chain_path = Some(
-                    args.get(i + 1)
-                        .context("missing value for --chain")?
-                        .clone(),
-                );
-                i += 2;
-            }
-            "--from" => {
-                from_sample = Some(args.get(i + 1).context("missing value for --from")?.clone());
-                i += 2;
-            }
-            "--to" => {
-                to_sample = Some(args.get(i + 1).context("missing value for --to")?.clone());
-                i += 2;
-            }
+            "--gfa" => gfa_path = Some(cur.owned("--gfa")?),
+            "--chain" => chain_path = Some(cur.owned("--chain")?),
+            "--from" => from_sample = Some(cur.owned("--from")?),
+            "--to" => to_sample = Some(cur.owned("--to")?),
             "--to-chrom" => {
-                let raw = args.get(i + 1).context("missing value for --to-chrom")?;
-                for c in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                for c in cur
+                    .value("--to-chrom")?
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     to_chroms.insert(c.to_string());
                 }
-                i += 2;
             }
             "--bed" => {
                 anyhow::ensure!(
                     input_path.is_none(),
                     "specify only one of --bed or --gff (received duplicate feature input)"
                 );
-                input_path = Some(args.get(i + 1).context("missing value for --bed")?.clone());
+                input_path = Some(cur.owned("--bed")?);
                 is_gff = false;
-                i += 2;
             }
             "--gff" | "--gff3" => {
                 anyhow::ensure!(
                     input_path.is_none(),
                     "specify only one of --bed or --gff (received duplicate feature input)"
                 );
-                input_path = Some(args.get(i + 1).context("missing value for --gff")?.clone());
+                input_path = Some(cur.owned("--gff")?);
                 is_gff = true;
-                i += 2;
             }
-            "--out" | "-o" => {
-                out_path = Some(args.get(i + 1).context("missing value for --out")?.clone());
-                i += 2;
-            }
-            "--unmapped" => {
-                unmapped_path = Some(
-                    args.get(i + 1)
-                        .context("missing value for --unmapped")?
-                        .clone(),
-                );
-                i += 2;
-            }
+            "--out" | "-o" => out_path = Some(cur.owned("--out")?),
+            "--unmapped" => unmapped_path = Some(cur.owned("--unmapped")?),
             "--min-frac" => {
-                min_frac = args
-                    .get(i + 1)
-                    .context("missing value for --min-frac")?
-                    .parse()
-                    .context("parsing --min-frac")?;
+                min_frac = cur.parse("--min-frac")?;
                 anyhow::ensure!(
                     min_frac.is_finite() && (0.0..=1.0).contains(&min_frac),
                     "--min-frac must be finite and in 0.0..=1.0, got {min_frac}"
                 );
-                i += 2;
             }
-            "--bridge-bp" => {
-                bridge_bp = args
-                    .get(i + 1)
-                    .context("missing value for --bridge-bp")?
-                    .parse()
-                    .context("parsing --bridge-bp")?;
-                i += 2;
-            }
-            "--bridge-chain" => {
-                bridge_bp = usize::MAX;
-                i += 1;
-            }
-            _ => bail!("unknown argument '{}'", args[i]),
+            "--bridge-bp" => bridge_bp = cur.parse("--bridge-bp")?,
+            "--bridge-chain" => bridge_bp = usize::MAX,
+            other => bail!("unknown argument '{other}'"),
         }
     }
 

@@ -1,6 +1,7 @@
 //! Streaming MDL + BOCPD + SDUST filter for PAF alignments (e.g. `FastGA` / `wfmash` outputs).
 
 use anyhow::{Context, Result, bail};
+use horizon_aligner::io_util::ArgCursor;
 use horizon_aligner::mdl::{DEFAULT_CRC_ALPHA, DEFAULT_CRC_N_CAL};
 use horizon_aligner::paf_filter::{NetScoreMode, PafFilterConfig, run_paf_filter};
 use std::env;
@@ -11,13 +12,6 @@ struct CliArgs {
     threads: Option<usize>,
 }
 
-fn next_arg_val<'a>(args: &'a [String], i: usize, flag: &str) -> Result<&'a str> {
-    args.get(i + 1)
-        .map(String::as_str)
-        .with_context(|| format!("missing value for {flag}"))
-}
-
-#[allow(clippy::too_many_lines)]
 fn parse_args() -> Result<Option<CliArgs>> {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut paf_path: Option<String> = None;
@@ -34,9 +28,9 @@ fn parse_args() -> Result<Option<CliArgs>> {
     let mut max_occ: Option<usize> = None;
     let mut net_score = NetScoreMode::Mdl;
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
+    let mut cur = ArgCursor::new(&args);
+    while let Some(flag) = cur.next_flag() {
+        match flag {
             "-h" | "--help" => {
                 println!(
                     "usage: horizon_filter --paf <in.paf[.gz]|-> [--query <q.fa>] [--target <t.fa>] [--seqs <all.fa>] [--out <out.paf>] [-t N | --threads N] [--min-bits <f64>] [--crc-alpha <f64>] [--crc-n-cal <usize>] [--min-nonrepeat-bp <usize>] [--min-len <usize>] [--net] [--max-occ <usize>] [--net-score mdl|log-length-ani] [--keep-all]"
@@ -48,95 +42,48 @@ fn parse_args() -> Result<Option<CliArgs>> {
                 return Ok(None);
             }
             "-t" | "--threads" => {
-                let raw = next_arg_val(&args, i, "--threads")?;
-                threads = Some(horizon_aligner::parse_threads_arg(raw)?);
-                i += 2;
+                threads = Some(horizon_aligner::parse_threads_arg(cur.value("--threads")?)?);
             }
-            "--paf" | "-i" => {
-                paf_path = Some(next_arg_val(&args, i, "--paf")?.to_owned());
-                i += 2;
-            }
-            "--query" | "-q" => {
-                query_fa = Some(next_arg_val(&args, i, "--query")?.to_owned());
-                i += 2;
-            }
-            "--target" => {
-                target_fa = Some(next_arg_val(&args, i, "--target")?.to_owned());
-                i += 2;
-            }
+            "--paf" | "-i" => paf_path = Some(cur.owned("--paf")?),
+            "--query" | "-q" => query_fa = Some(cur.owned("--query")?),
+            "--target" => target_fa = Some(cur.owned("--target")?),
             "--seqs" | "-s" => {
-                let s = next_arg_val(&args, i, "--seqs")?.to_owned();
+                let s = cur.owned("--seqs")?;
                 query_fa = Some(s.clone());
                 target_fa = Some(s);
-                i += 2;
             }
-            "--out" | "-o" => {
-                out_path = Some(next_arg_val(&args, i, "--out")?.to_owned());
-                i += 2;
-            }
+            "--out" | "-o" => out_path = Some(cur.owned("--out")?),
             "--min-bits" => {
-                let val: f64 = next_arg_val(&args, i, "--min-bits")?
-                    .parse()
-                    .context("parsing --min-bits")?;
+                let val: f64 = cur.parse("--min-bits")?;
                 anyhow::ensure!(val.is_finite(), "--min-bits must be finite, got {val}");
                 min_bits_override = Some(val);
-                i += 2;
             }
             "--crc-alpha" => {
-                let val: f64 = next_arg_val(&args, i, "--crc-alpha")?
-                    .parse()
-                    .context("parsing --crc-alpha")?;
+                let val: f64 = cur.parse("--crc-alpha")?;
                 anyhow::ensure!(
                     val.is_finite() && val > 0.0 && val <= 1.0,
                     "--crc-alpha must be in (0, 1], got {val}"
                 );
                 crc_alpha = val;
-                i += 2;
             }
-            "--crc-n-cal" => {
-                crc_n_cal = next_arg_val(&args, i, "--crc-n-cal")?
-                    .parse()
-                    .context("parsing --crc-n-cal")?;
-                i += 2;
-            }
-            "--min-nonrepeat-bp" => {
-                min_nonrepeat_bp = next_arg_val(&args, i, "--min-nonrepeat-bp")?
-                    .parse()
-                    .context("parsing --min-nonrepeat-bp")?;
-                i += 2;
-            }
-            "--min-len" => {
-                min_aln_len = next_arg_val(&args, i, "--min-len")?
-                    .parse()
-                    .context("parsing --min-len")?;
-                i += 2;
-            }
-            "--keep-all" => {
-                keep_all = true;
-                i += 1;
-            }
-            "--net" => {
-                max_occ = Some(1);
-                i += 1;
-            }
+            "--crc-n-cal" => crc_n_cal = cur.parse("--crc-n-cal")?,
+            "--min-nonrepeat-bp" => min_nonrepeat_bp = cur.parse("--min-nonrepeat-bp")?,
+            "--min-len" => min_aln_len = cur.parse("--min-len")?,
+            "--keep-all" => keep_all = true,
+            "--net" => max_occ = Some(1),
             "--max-occ" => {
-                let k: usize = next_arg_val(&args, i, "--max-occ")?
-                    .parse()
-                    .context("parsing --max-occ")?;
+                let k: usize = cur.parse("--max-occ")?;
                 anyhow::ensure!(k >= 1, "--max-occ must be >= 1");
                 max_occ = Some(k);
-                i += 2;
             }
             "--net-score" => {
-                let raw = next_arg_val(&args, i, "--net-score")?;
-                net_score = match raw {
+                net_score = match cur.value("--net-score")? {
                     "mdl" => NetScoreMode::Mdl,
                     "log-length-ani" | "log_length_ani" => NetScoreMode::LogLengthAni,
                     other => {
                         bail!("invalid --net-score `{other}` (expected `mdl` or `log-length-ani`)")
                     }
                 };
-                i += 2;
             }
             other => bail!("unknown argument '{other}'"),
         }

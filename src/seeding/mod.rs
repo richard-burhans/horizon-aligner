@@ -235,7 +235,7 @@ pub(crate) use flat_index::FlatSeedIndex;
 mod sketch;
 pub use sketch::{
     ContigIndex, IndexedGenome, adaptive_top_k_for_fragmentation, effective_contig_count,
-    merge_contig_sketches, prepare_contig_index, prepare_contig_index_owned,
+    merge_contig_sketches, prepare_contig_index, prepare_contig_index_owned, schedule_contig_pairs,
     select_top_k_for_target_refs, select_top_k_pairs, shared_seed_count, sketch_jaccard,
 };
 
