@@ -1,5 +1,5 @@
-//! Zero-allocation streaming PAF parser, parallel counts-only scorer, and compact interned
-//! interval netter for sequence-free `horizon_filter` runs (`--query`/`--target` absent).
+//! Zero-allocation streaming PAF parser, parallel counts-only & sequence-aware SDUST+MDL+CRC
+//! scorer, and compact interned interval netter for `horizon_filter`.
 //!
 //! Eliminates per-record `qname`/`tname`/`Vec<String>` heap allocations by borrowing fields
 //! directly from 4 MiB line chunks, interning contig names once into dense `u32` IDs, and
@@ -7,13 +7,14 @@
 
 use super::net::{BinnedIntervals, CoalescedIntervals, net_rank_score_fields};
 use super::{
-    NetScoreMode, PafFilterConfig, PafFilterStats, ScoreResult, base_floor_from_lens,
-    score_counts_only_raw,
+    IndexedSeq, NetScoreMode, PafFilterConfig, PafFilterStats, PafScoreFields, ScoreResult,
+    base_floor_from_lens, calibrate_paf_operator_crc, lookup_contig, score_counts_only_raw,
+    score_paf_fields_with_floor,
 };
 use crate::io_util::{open_text_reader, open_text_writer, read_bounded_line};
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 
@@ -22,18 +23,22 @@ const CHUNK_TARGET_BYTES: usize = 4 * 1024 * 1024;
 const CHUNK_MAX_LINES: usize = 4_096;
 const PAR_MIN_LINES: usize = 256;
 
-struct ParsedFastLine<'a> {
+type CrcCache = HashMap<String, HashMap<String, f64>>;
+
+struct BorrowedPafLine<'a> {
     qname: &'a str,
+    qlen: usize,
     qstart: usize,
     qend: usize,
     strand: char,
     tname: &'a str,
+    tlen: usize,
     tstart: usize,
     tend: usize,
     matches: usize,
     aln_len: usize,
     mapq: u8,
-    res: ScoreResult,
+    cigar: Option<&'a str>,
     raw_line: &'a str,
 }
 
@@ -92,12 +97,8 @@ fn next_usize(it: &mut std::str::Split<'_, char>, name: &str) -> Result<usize> {
         .with_context(|| format!("invalid integer in PAF field {name}: '{s}'"))
 }
 
-fn parse_and_score_line(
-    trimmed: &str,
-    min_bits_override: Option<f64>,
-) -> Result<ParsedFastLine<'_>> {
+fn parse_paf_line_borrowed(trimmed: &str) -> Result<BorrowedPafLine<'_>> {
     let mut fields = trimmed.split('\t');
-
     let qname = next_str(&mut fields, "qname")?;
     let qlen = next_usize(&mut fields, "qlen")?;
     let qstart = next_usize(&mut fields, "qstart")?;
@@ -135,21 +136,20 @@ fn parse_and_score_line(
         }
     }
 
-    let threshold_bits = min_bits_override.unwrap_or_else(|| base_floor_from_lens(qlen, tlen));
-    let res = score_counts_only_raw(matches, aln_len, cigar, threshold_bits);
-
-    Ok(ParsedFastLine {
+    Ok(BorrowedPafLine {
         qname,
+        qlen,
         qstart,
         qend,
         strand,
         tname,
+        tlen,
         tstart,
         tend,
         matches,
         aln_len,
         mapq,
-        res,
+        cigar,
         raw_line: trimmed,
     })
 }
@@ -367,9 +367,52 @@ fn net_compact_records(
     (kept, dropped)
 }
 
+fn populate_crc_cache_for_chunk(
+    lines: &[BorrowedPafLine<'_>],
+    cfg: &PafFilterConfig,
+    q_map: &HashMap<String, IndexedSeq>,
+    t_ref: &HashMap<String, IndexedSeq>,
+    crc_cache: &mut CrcCache,
+) {
+    let mut missing: Vec<(String, String, f64)> = Vec::new();
+    let mut seen: HashSet<(&str, &str)> = HashSet::new();
+    for rec in lines {
+        let cached = crc_cache
+            .get(rec.qname)
+            .is_some_and(|m| m.contains_key(rec.tname));
+        if !cached
+            && seen.insert((rec.qname, rec.tname))
+            && lookup_contig(q_map, rec.qname).is_some()
+            && lookup_contig(t_ref, rec.tname).is_some()
+        {
+            missing.push((
+                rec.qname.to_owned(),
+                rec.tname.to_owned(),
+                base_floor_from_lens(rec.qlen, rec.tlen),
+            ));
+        }
+    }
+    if missing.is_empty() {
+        return;
+    }
+    let computed: Vec<(String, String, f64)> = missing
+        .into_par_iter()
+        .filter_map(|(qn, tn, base_floor)| {
+            let (qs, _) = lookup_contig(q_map, &qn)?;
+            let (ts, _) = lookup_contig(t_ref, &tn)?;
+            let val = calibrate_paf_operator_crc(qs, ts, cfg.crc_n_cal, cfg.crc_alpha, base_floor);
+            Some((qn, tn, val))
+        })
+        .collect();
+    for (qn, tn, val) in computed {
+        crc_cache.entry(qn).or_default().insert(tn, val);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn consume_parsed_line(
-    rec: &ParsedFastLine<'_>,
+fn consume_scored_line(
+    rec: &BorrowedPafLine<'_>,
+    res: ScoreResult,
     cfg: &PafFilterConfig,
     interner: &mut ContigInterner,
     raw_arena: &mut String,
@@ -378,8 +421,8 @@ fn consume_parsed_line(
     stats: &mut PafFilterStats,
 ) -> Result<()> {
     stats.total += 1;
-    let pass_len = rec.aln_len >= cfg.min_aln_len && rec.res.nonrepeat_bp >= cfg.min_nonrepeat_bp;
-    let pass_mdl = rec.res.mdl_bits >= rec.res.threshold_bits;
+    let pass_len = rec.aln_len >= cfg.min_aln_len && res.nonrepeat_bp >= cfg.min_nonrepeat_bp;
+    let pass_mdl = res.mdl_bits >= res.threshold_bits;
     let pass = pass_len && pass_mdl;
 
     if !pass {
@@ -398,10 +441,10 @@ fn consume_parsed_line(
             raw_arena.push_str(rec.raw_line);
             let raw_len = rec.raw_line.len();
             let rank_score =
-                net_rank_score_fields(rec.aln_len, rec.matches, rec.res.mdl_bits, cfg.net_score);
+                net_rank_score_fields(rec.aln_len, rec.matches, res.mdl_bits, cfg.net_score);
             net_buf.push(CompactNetRec {
                 rank_score,
-                mdl_bits: rec.res.mdl_bits,
+                mdl_bits: res.mdl_bits,
                 q_id,
                 t_id,
                 qstart: rec.qstart,
@@ -416,7 +459,7 @@ fn consume_parsed_line(
                 mapq: rec.mapq,
             });
         } else if cfg.keep_all {
-            write_raw_paf_line_with_mdl(out, rec.raw_line, rec.res.mdl_bits, 1)?;
+            write_raw_paf_line_with_mdl(out, rec.raw_line, res.mdl_bits, 1)?;
         }
         return Ok(());
     }
@@ -426,55 +469,170 @@ fn consume_parsed_line(
             stats.kept += 1;
         }
         let hb = u8::from(!pass);
-        write_raw_paf_line_with_mdl(out, rec.raw_line, rec.res.mdl_bits, hb)?;
+        write_raw_paf_line_with_mdl(out, rec.raw_line, res.mdl_bits, hb)?;
     }
     Ok(())
 }
 
-pub(super) fn run_paf_filter_counts_only(cfg: &PafFilterConfig) -> Result<PafFilterStats> {
+struct StreamState {
+    stats: PafFilterStats,
+    interner: ContigInterner,
+    raw_arena: String,
+    net_buf: Vec<CompactNetRec>,
+    crc_cache: CrcCache,
+}
+
+fn process_counts_chunk(
+    chunk_buf: &str,
+    spans: &[(usize, usize)],
+    use_par: bool,
+    cfg: &PafFilterConfig,
+    state: &mut StreamState,
+    out: &mut crate::io_util::TextWriter,
+) -> Result<()> {
+    let parse_and_score = |&(s, e): &(usize, usize)| -> Result<(BorrowedPafLine<'_>, ScoreResult)> {
+        let line = parse_paf_line_borrowed(&chunk_buf[s..e])?;
+        let threshold = cfg
+            .min_bits_override
+            .unwrap_or_else(|| base_floor_from_lens(line.qlen, line.tlen));
+        let res = score_counts_only_raw(line.matches, line.aln_len, line.cigar, threshold);
+        Ok((line, res))
+    };
+    if use_par && spans.len() >= PAR_MIN_LINES {
+        let parsed: Vec<Result<(BorrowedPafLine<'_>, ScoreResult)>> =
+            spans.par_iter().map(parse_and_score).collect();
+        for item in parsed {
+            let (line, res) = item?;
+            consume_scored_line(
+                &line,
+                res,
+                cfg,
+                &mut state.interner,
+                &mut state.raw_arena,
+                &mut state.net_buf,
+                out,
+                &mut state.stats,
+            )?;
+        }
+    } else {
+        for span in spans {
+            let (line, res) = parse_and_score(span)?;
+            consume_scored_line(
+                &line,
+                res,
+                cfg,
+                &mut state.interner,
+                &mut state.raw_arena,
+                &mut state.net_buf,
+                out,
+                &mut state.stats,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_seq_chunk(
+    chunk_buf: &str,
+    spans: &[(usize, usize)],
+    use_par: bool,
+    cfg: &PafFilterConfig,
+    q_map: Option<&HashMap<String, IndexedSeq>>,
+    t_ref: Option<&HashMap<String, IndexedSeq>>,
+    state: &mut StreamState,
+    out: &mut crate::io_util::TextWriter,
+) -> Result<()> {
+    let lines: Vec<BorrowedPafLine<'_>> = if use_par && spans.len() >= PAR_MIN_LINES {
+        let res_vec: Vec<Result<BorrowedPafLine<'_>>> = spans
+            .par_iter()
+            .map(|&(s, e)| parse_paf_line_borrowed(&chunk_buf[s..e]))
+            .collect();
+        res_vec.into_iter().collect::<Result<Vec<_>>>()?
+    } else {
+        spans
+            .iter()
+            .map(|&(s, e)| parse_paf_line_borrowed(&chunk_buf[s..e]))
+            .collect::<Result<Vec<_>>>()?
+    };
+
+    if cfg.min_bits_override.is_none()
+        && cfg.crc_n_cal > 0
+        && let (Some(qm), Some(tm)) = (q_map, t_ref)
+    {
+        populate_crc_cache_for_chunk(&lines, cfg, qm, tm, &mut state.crc_cache);
+    }
+
+    let crc_cache = &state.crc_cache;
+    let scores: Vec<ScoreResult> = lines
+        .par_iter()
+        .map(|line| {
+            let base_floor = base_floor_from_lens(line.qlen, line.tlen);
+            let mut threshold_bits = cfg.min_bits_override.unwrap_or(base_floor);
+            if cfg.min_bits_override.is_none()
+                && cfg.crc_n_cal > 0
+                && let Some(&crc_floor) = crc_cache.get(line.qname).and_then(|m| m.get(line.tname))
+            {
+                threshold_bits = threshold_bits.max(crc_floor);
+            }
+            let fields = PafScoreFields {
+                qname: line.qname,
+                qstart: line.qstart,
+                qend: line.qend,
+                strand: line.strand,
+                tname: line.tname,
+                tstart: line.tstart,
+                tend: line.tend,
+                matches: line.matches,
+                aln_len: line.aln_len,
+                cigar: line.cigar,
+            };
+            score_paf_fields_with_floor(&fields, q_map, t_ref, threshold_bits)
+        })
+        .collect();
+    for (line, res) in lines.iter().zip(scores) {
+        consume_scored_line(
+            line,
+            res,
+            cfg,
+            &mut state.interner,
+            &mut state.raw_arena,
+            &mut state.net_buf,
+            out,
+            &mut state.stats,
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn run_paf_filter_streaming(
+    cfg: &PafFilterConfig,
+    q_map: Option<&HashMap<String, IndexedSeq>>,
+    t_ref: Option<&HashMap<String, IndexedSeq>>,
+) -> Result<PafFilterStats> {
     let mut reader = open_text_reader(Path::new(&cfg.paf_path))
         .with_context(|| format!("opening PAF '{}'", cfg.paf_path))?;
     let mut out = open_text_writer(cfg.out_path.as_deref())?;
-    let mut stats = PafFilterStats::default();
-    let mut interner = ContigInterner::default();
-    let mut raw_arena = String::new();
-    let mut net_buf: Vec<CompactNetRec> = Vec::new();
+    let mut state = StreamState {
+        stats: PafFilterStats::default(),
+        interner: ContigInterner::default(),
+        raw_arena: String::new(),
+        net_buf: Vec::new(),
+        crc_cache: HashMap::new(),
+    };
     let mut line_scratch = String::new();
     let mut chunk_buf = String::with_capacity(CHUNK_TARGET_BYTES + 4096);
     let mut spans: Vec<(usize, usize)> = Vec::with_capacity(CHUNK_MAX_LINES);
     let use_par = rayon::current_num_threads() > 1;
+    let has_seqs = q_map.is_some() && t_ref.is_some();
 
     while read_line_chunk(&mut reader, &mut line_scratch, &mut chunk_buf, &mut spans)? {
-        if use_par && spans.len() >= PAR_MIN_LINES {
-            let parsed: Vec<Result<ParsedFastLine<'_>>> = spans
-                .par_iter()
-                .map(|&(s, e)| parse_and_score_line(&chunk_buf[s..e], cfg.min_bits_override))
-                .collect();
-            for item in parsed {
-                let rec = item?;
-                consume_parsed_line(
-                    &rec,
-                    cfg,
-                    &mut interner,
-                    &mut raw_arena,
-                    &mut net_buf,
-                    &mut out,
-                    &mut stats,
-                )?;
-            }
+        if has_seqs {
+            process_seq_chunk(
+                &chunk_buf, &spans, use_par, cfg, q_map, t_ref, &mut state, &mut out,
+            )?;
         } else {
-            for &(s, e) in &spans {
-                let rec = parse_and_score_line(&chunk_buf[s..e], cfg.min_bits_override)?;
-                consume_parsed_line(
-                    &rec,
-                    cfg,
-                    &mut interner,
-                    &mut raw_arena,
-                    &mut net_buf,
-                    &mut out,
-                    &mut stats,
-                )?;
-            }
+            process_counts_chunk(&chunk_buf, &spans, use_par, cfg, &mut state, &mut out)?;
         }
     }
     drop(chunk_buf);
@@ -482,23 +640,28 @@ pub(super) fn run_paf_filter_counts_only(cfg: &PafFilterConfig) -> Result<PafFil
     drop(line_scratch);
 
     if let Some(k) = cfg.max_occ {
-        let (netted, dropped) =
-            net_compact_records(net_buf, &interner, k, cfg.net_score, cfg.keep_all);
-        stats.kept = netted.len();
+        let (netted, dropped) = net_compact_records(
+            state.net_buf,
+            &state.interner,
+            k,
+            cfg.net_score,
+            cfg.keep_all,
+        );
+        state.stats.kept = netted.len();
         for rec in netted {
-            let raw = &raw_arena[rec.raw_off..rec.raw_off + rec.raw_len];
+            let raw = &state.raw_arena[rec.raw_off..rec.raw_off + rec.raw_len];
             write_raw_paf_line_with_mdl(&mut out, raw, rec.mdl_bits, 0)?;
         }
         if cfg.keep_all {
             for rec in dropped {
-                let raw = &raw_arena[rec.raw_off..rec.raw_off + rec.raw_len];
+                let raw = &state.raw_arena[rec.raw_off..rec.raw_off + rec.raw_len];
                 write_raw_paf_line_with_mdl(&mut out, raw, rec.mdl_bits, 1)?;
             }
         }
     }
 
     out.finish()?;
-    Ok(stats)
+    Ok(state.stats)
 }
 
 #[cfg(test)]
@@ -506,11 +669,15 @@ mod tests {
     use super::*;
     use crate::paf::{PafRecord, stream_paf_records};
     use crate::paf_filter::net::net_top_k_partition_opts;
-    use crate::paf_filter::{base_floor_for_record, score_from_counts_only};
+    use crate::paf_filter::{base_floor_for_record, score_paf_record_with_floor};
     use std::ops::ControlFlow;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn reference_counts_only(cfg: &PafFilterConfig) -> Result<(PafFilterStats, String)> {
+    fn reference_filter(
+        cfg: &PafFilterConfig,
+        q_map: Option<&HashMap<String, IndexedSeq>>,
+        t_ref: Option<&HashMap<String, IndexedSeq>>,
+    ) -> Result<(PafFilterStats, String)> {
         let mut stats = PafFilterStats::default();
         let mut out = Vec::<u8>::new();
         let mut net_buf: Vec<(PafRecord, ScoreResult)> = Vec::new();
@@ -519,7 +686,7 @@ mod tests {
             let threshold = cfg
                 .min_bits_override
                 .unwrap_or_else(|| base_floor_for_record(&rec));
-            let res = score_from_counts_only(&rec, threshold);
+            let res = score_paf_record_with_floor(&rec, q_map, t_ref, threshold);
             let pass_len =
                 rec.aln_len >= cfg.min_aln_len && res.nonrepeat_bp >= cfg.min_nonrepeat_bp;
             let pass_mdl = res.mdl_bits >= res.threshold_bits;
@@ -562,15 +729,13 @@ mod tests {
     }
 
     #[test]
-    fn fast_counts_only_matches_reference_byte_for_byte_across_modes() {
+    fn fast_streaming_matches_reference_byte_for_byte_counts_and_seq_modes() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!("hz_fast_counts_{nanos}"));
+        let dir = std::env::temp_dir().join(format!("hz_fast_stream_{nanos}"));
         std::fs::create_dir_all(&dir).expect("mkdir");
         let in_paf = dir.join("in.paf");
-        // Mix clean records, overlapping records, pre-existing md:f:/mb:f:/hb:i: tags, empty
-        // trailing tabs, comment lines, tie-break cases, and low-scoring rejects.
         let sample = "\
 # header comment
 q1\t10000\t0\t1000\t+\tt1\t10000\t0\t1000\t980\t1000\t60\ttp:A:P\tcg:Z:500=20X480=
@@ -583,16 +748,34 @@ q3\t10000\t500\t1500\t-\tt3\t10000\t500\t1500\t950\t1000\t60\tcg:Z:1000M
 ";
         std::fs::write(&in_paf, sample).expect("write paf");
 
+        // Also test sequence-aware mode with real complex DNA + tandem repeat.
+        let mut s: u64 = 0xDEAD_BEEF_1234_5678;
+        let bases = *b"ACGT";
+        let dna: Vec<u8> = (0..10_000)
+            .map(|_| {
+                s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                bases[((s >> 32) & 3) as usize]
+            })
+            .collect();
+        let mut q_map = HashMap::new();
+        q_map.insert("q1".to_owned(), IndexedSeq::from_dna(dna.clone()));
+        q_map.insert("q3".to_owned(), IndexedSeq::from_dna(dna.clone()));
+        let mut t_map = HashMap::new();
+        t_map.insert("t1".to_owned(), IndexedSeq::from_dna(dna.clone()));
+        t_map.insert("t3".to_owned(), IndexedSeq::from_dna(dna));
+
         let cases = [
-            (None, NetScoreMode::Mdl, false),
-            (None, NetScoreMode::Mdl, true),
-            (Some(1), NetScoreMode::Mdl, false),
-            (Some(1), NetScoreMode::LogLengthAni, false),
-            (Some(2), NetScoreMode::Mdl, false),
-            (Some(2), NetScoreMode::LogLengthAni, true),
+            (None, NetScoreMode::Mdl, false, false),
+            (None, NetScoreMode::Mdl, true, false),
+            (Some(1), NetScoreMode::Mdl, false, false),
+            (Some(1), NetScoreMode::LogLengthAni, false, false),
+            (Some(2), NetScoreMode::Mdl, false, false),
+            (Some(2), NetScoreMode::LogLengthAni, true, false),
+            (Some(1), NetScoreMode::Mdl, false, true),
+            (Some(1), NetScoreMode::LogLengthAni, true, true),
         ];
 
-        for (idx, (max_occ, net_score, keep_all)) in cases.into_iter().enumerate() {
+        for (idx, (max_occ, net_score, keep_all, with_seq)) in cases.into_iter().enumerate() {
             let out_paf = dir.join(format!("out_{idx}.paf"));
             let cfg = PafFilterConfig {
                 paf_path: in_paf.to_string_lossy().into_owned(),
@@ -608,9 +791,11 @@ q3\t10000\t500\t1500\t-\tt3\t10000\t500\t1500\t950\t1000\t60\tcg:Z:1000M
                 max_occ,
                 net_score,
             };
-            let fast_stats = run_paf_filter_counts_only(&cfg).expect("fast");
+            let qm = with_seq.then_some(&q_map);
+            let tm = with_seq.then_some(&t_map);
+            let fast_stats = run_paf_filter_streaming(&cfg, qm, tm).expect("fast");
             let fast_text = std::fs::read_to_string(&out_paf).expect("read out");
-            let (ref_stats, ref_text) = reference_counts_only(&cfg).expect("ref");
+            let (ref_stats, ref_text) = reference_filter(&cfg, qm, tm).expect("ref");
             assert_eq!(fast_stats.total, ref_stats.total, "case {idx} total");
             assert_eq!(fast_stats.kept, ref_stats.kept, "case {idx} kept");
             assert_eq!(

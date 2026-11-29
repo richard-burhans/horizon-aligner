@@ -60,55 +60,29 @@ fn parse_args() -> Result<Option<CliArgs>> {
     let mut divergence: Option<f64> = None;
     let mut threads: Option<usize> = None;
 
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
+    let mut cur = horizon_aligner::io_util::ArgCursor::new(&args);
+    while let Some(flag) = cur.next_flag() {
+        match flag {
             "-V" | "--version" => {
                 println!("horizon_resolve {}", env!("CARGO_PKG_VERSION"));
                 return Ok(None);
             }
-            "--out" | "-o" => {
-                i += 1;
-                out_path = Some(args.get(i).context("missing value for --out")?.clone());
-            }
-            "--vcf" => {
-                i += 1;
-                vcf_path = Some(args.get(i).context("missing value for --vcf")?.clone());
-            }
-            "--vcf-ref" => {
-                i += 1;
-                vcf_ref = Some(args.get(i).context("missing value for --vcf-ref")?.clone());
-            }
+            "--out" | "-o" => out_path = Some(cur.owned("--out")?),
+            "--vcf" => vcf_path = Some(cur.owned("--vcf")?),
+            "--vcf-ref" => vcf_ref = Some(cur.owned("--vcf-ref")?),
             "--nested-snarls" => nested_snarls = true,
             "--collapse-dups" => collapse_dups = true,
             "--tag-walks" => tag_walks = true,
             "--max-bubble-steps" => {
-                i += 1;
-                max_bubble_steps = args
-                    .get(i)
-                    .context("missing value for --max-bubble-steps")?
-                    .parse()
-                    .context("invalid --max-bubble-steps")?;
+                max_bubble_steps = cur.parse("--max-bubble-steps")?;
                 anyhow::ensure!(
                     max_bubble_steps >= 2,
                     "--max-bubble-steps must be at least 2 (got {max_bubble_steps})"
                 );
             }
-            "--min-anchor-bp" => {
-                i += 1;
-                min_anchor_bp = args
-                    .get(i)
-                    .context("missing value for --min-anchor-bp")?
-                    .parse()
-                    .context("invalid --min-anchor-bp")?;
-            }
+            "--min-anchor-bp" => min_anchor_bp = cur.parse("--min-anchor-bp")?,
             "--divergence" => {
-                i += 1;
-                let d: f64 = args
-                    .get(i)
-                    .context("missing value for --divergence")?
-                    .parse()
-                    .context("invalid --divergence")?;
+                let d: f64 = cur.parse("--divergence")?;
                 anyhow::ensure!(
                     d.is_finite() && d > 0.0,
                     "--divergence must be a finite positive number, got {d}"
@@ -116,17 +90,13 @@ fn parse_args() -> Result<Option<CliArgs>> {
                 divergence = Some(d.clamp(1e-6, 0.75));
             }
             "-t" | "--threads" => {
-                i += 1;
-                threads = Some(horizon_aligner::parse_threads_arg(
-                    args.get(i).context("missing value for --threads")?,
-                )?);
+                threads = Some(horizon_aligner::parse_threads_arg(cur.value("--threads")?)?);
             }
             other if (!other.starts_with('-') || other == "-") && gfa_in.is_none() => {
                 gfa_in = Some(other.to_string());
             }
             other => bail!("unknown argument: {other}"),
         }
-        i += 1;
     }
 
     let gfa_in = gfa_in.context("missing <input.gfa[.gz]>")?;

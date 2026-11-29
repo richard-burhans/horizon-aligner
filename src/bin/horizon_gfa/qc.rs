@@ -111,21 +111,16 @@ pub(crate) fn cmd_qc(args: &[String]) -> Result<()> {
     let t0 = Instant::now();
     let mut gfa_path: Option<String> = None;
     let mut max_segments: usize = 5_000_000;
-    let mut i = 2usize;
-    while i < args.len() {
-        match args[i].as_str() {
+    let mut cur = horizon_aligner::io_util::ArgCursor::new(&args[2..]);
+    while let Some(flag) = cur.next_flag() {
+        match flag {
             "--max-segments" => {
-                max_segments = args
-                    .get(i + 1)
-                    .context("missing value for --max-segments")?
-                    .parse()
-                    .context("parsing --max-segments")?;
+                max_segments = cur.parse("--max-segments")?;
                 anyhow::ensure!(
                     u32::try_from(max_segments).is_ok(),
                     "--max-segments must be <= {} (got {max_segments})",
                     u32::MAX
                 );
-                i += 2;
             }
             other if other.starts_with('-') && other != "-" => {
                 bail!("unknown flag in qc: {other}");
@@ -136,7 +131,6 @@ pub(crate) fn cmd_qc(args: &[String]) -> Result<()> {
                     "qc accepts only one <file.gfa[.gz]|-> argument, got extra `{other}`"
                 );
                 gfa_path = Some(other.to_owned());
-                i += 1;
             }
         }
     }

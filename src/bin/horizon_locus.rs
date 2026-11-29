@@ -509,9 +509,9 @@ fn parse_args() -> Result<Option<LocusCli>> {
     let mut consistency = false;
     let mut repair_frameshifts = false;
 
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
+    let mut cur = horizon_aligner::io_util::ArgCursor::new(&args);
+    while let Some(flag) = cur.next_flag() {
+        match flag {
             "-h" | "--help" => {
                 println!(
                     "usage: horizon_locus --fasta <locus.fa[.gz]> --out-prefix <prefix> [--ref <seq_name>] [--threads <N>] [--respect-softmask] [--hnex] [--consistency] [--repair-frameshifts]"
@@ -522,26 +522,11 @@ fn parse_args() -> Result<Option<LocusCli>> {
                 println!("horizon_locus {}", env!("CARGO_PKG_VERSION"));
                 return Ok(None);
             }
-            "--fasta" | "-i" => {
-                i += 1;
-                fasta_path = Some(args.get(i).context("missing value for --fasta")?.clone());
-            }
-            "--out-prefix" | "-o" => {
-                i += 1;
-                out_prefix = Some(
-                    args.get(i)
-                        .context("missing value for --out-prefix")?
-                        .clone(),
-                );
-            }
-            "--ref" => {
-                i += 1;
-                focal_ref = Some(args.get(i).context("missing value for --ref")?.clone());
-            }
+            "--fasta" | "-i" => fasta_path = Some(cur.owned("--fasta")?),
+            "--out-prefix" | "-o" => out_prefix = Some(cur.owned("--out-prefix")?),
+            "--ref" => focal_ref = Some(cur.owned("--ref")?),
             "--threads" | "-t" => {
-                i += 1;
-                let raw = args.get(i).context("missing value for --threads")?;
-                threads = Some(horizon_aligner::parse_threads_arg(raw)?);
+                threads = Some(horizon_aligner::parse_threads_arg(cur.value("--threads")?)?);
             }
             "--respect-softmask" => respect_softmask = true,
             "--hnex" => emit_hnex = true,
@@ -549,7 +534,6 @@ fn parse_args() -> Result<Option<LocusCli>> {
             "--repair-frameshifts" => repair_frameshifts = true,
             other => bail!("unknown argument: {other}"),
         }
-        i += 1;
     }
 
     Ok(Some(LocusCli {

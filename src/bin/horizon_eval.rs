@@ -1,6 +1,6 @@
 //! Evaluate `horizon-aligner` recall, precision, and abstention against truth MAF (supports single- and multi-contig FASTAs).
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use horizon_aligner::formats::for_each_maf_stanza_reader;
 use horizon_aligner::{
     AlignConfig, align_contig_pair_runs, init_rayon_threads, parse_hsp_threshold_arg,
@@ -197,9 +197,9 @@ fn parse_eval_args() -> Result<Option<EvalCliArgs>> {
     let mut threads = None;
     let mut min_fallback_cov = None;
     let mut hsp_threshold = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
+    let mut cur = horizon_aligner::io_util::ArgCursor::new(&args);
+    while let Some(flag) = cur.next_flag() {
+        match flag {
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(None);
@@ -208,30 +208,17 @@ fn parse_eval_args() -> Result<Option<EvalCliArgs>> {
                 println!("horizon_eval {}", env!("CARGO_PKG_VERSION"));
                 return Ok(None);
             }
-            "-t" | "--threads" => {
-                let raw = args.get(i + 1).context("missing value for --threads")?;
-                threads = Some(parse_threads_arg(raw)?);
-                i += 2;
-            }
+            "-t" | "--threads" => threads = Some(parse_threads_arg(cur.value("--threads")?)?),
             "--min-fallback-cov" => {
-                let raw = args
-                    .get(i + 1)
-                    .context("missing value for --min-fallback-cov")?;
-                min_fallback_cov = Some(parse_min_fallback_cov_arg(raw)?);
-                i += 2;
+                min_fallback_cov = Some(parse_min_fallback_cov_arg(
+                    cur.value("--min-fallback-cov")?,
+                )?);
             }
             "--hsp-threshold" => {
-                let raw = args
-                    .get(i + 1)
-                    .context("missing value for --hsp-threshold")?;
-                hsp_threshold = Some(parse_hsp_threshold_arg(raw)?);
-                i += 2;
+                hsp_threshold = Some(parse_hsp_threshold_arg(cur.value("--hsp-threshold")?)?);
             }
             s if s.starts_with('-') && s != "-" => anyhow::bail!("unknown argument '{s}'"),
-            _ => {
-                pos.push(args[i].as_str());
-                i += 1;
-            }
+            other => pos.push(other),
         }
     }
     if pos.len() != 5 {

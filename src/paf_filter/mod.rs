@@ -3,15 +3,13 @@
 
 use crate::bocpd::{GAP_EXTEND_BITS, GAP_OPEN_BITS, IDENTITY_PRIOR, base_probs, joint_pair_bits};
 use crate::formats::read_fasta_contigs;
-use crate::io_util::open_text_writer;
 use crate::mdl::{HmmParams, calibrate_crc_threshold, calibrate_null_crc_for_gc};
-use crate::paf::{CigarOp, PafRecord, stream_paf_records};
+use crate::paf::{CigarIter, CigarOp, PafRecord};
 use crate::seeding::{complement_base, sdust_mask};
 use crate::splitmix64;
 use anyhow::{Context, Result};
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
-use std::ops::ControlFlow;
+use std::collections::HashMap;
 
 mod fast_counts;
 mod net;
@@ -465,7 +463,19 @@ pub fn calibrate_paf_operator_crc(
     calibrate_crc_threshold(&scores, alpha, base_floor)
 }
 
-#[allow(clippy::too_many_lines)]
+pub(super) struct PafScoreFields<'a> {
+    pub(super) qname: &'a str,
+    pub(super) qstart: usize,
+    pub(super) qend: usize,
+    pub(super) strand: char,
+    pub(super) tname: &'a str,
+    pub(super) tstart: usize,
+    pub(super) tend: usize,
+    pub(super) matches: usize,
+    pub(super) aln_len: usize,
+    pub(super) cigar: Option<&'a str>,
+}
+
 /// Score a single PAF record against optional indexed FASTAs under an explicit bit-savings floor.
 #[must_use]
 pub fn score_paf_record_with_floor<S: std::hash::BuildHasher>(
@@ -474,22 +484,45 @@ pub fn score_paf_record_with_floor<S: std::hash::BuildHasher>(
     t_map: Option<&HashMap<String, IndexedSeq, S>>,
     threshold_bits: f64,
 ) -> ScoreResult {
+    let fields = PafScoreFields {
+        qname: rec.qname.as_str(),
+        qstart: rec.qstart,
+        qend: rec.qend,
+        strand: rec.strand,
+        tname: rec.tname.as_str(),
+        tstart: rec.tstart,
+        tend: rec.tend,
+        matches: rec.matches,
+        aln_len: rec.aln_len,
+        cigar: rec.cigar(),
+    };
+    score_paf_fields_with_floor(&fields, q_map, t_map, threshold_bits)
+}
+
+#[allow(clippy::too_many_lines)]
+pub(super) fn score_paf_fields_with_floor<S: std::hash::BuildHasher>(
+    rec: &PafScoreFields<'_>,
+    q_map: Option<&HashMap<String, IndexedSeq, S>>,
+    t_map: Option<&HashMap<String, IndexedSeq, S>>,
+    threshold_bits: f64,
+) -> ScoreResult {
     let (Some(qm), Some(tm)) = (q_map, t_map) else {
-        return score_from_counts_only(rec, threshold_bits);
+        return score_counts_only_raw(rec.matches, rec.aln_len, rec.cigar, threshold_bits);
     };
     let (Some((qs, q_off)), Some((ts, t_off))) =
-        (lookup_contig(qm, &rec.qname), lookup_contig(tm, &rec.tname))
+        (lookup_contig(qm, rec.qname), lookup_contig(tm, rec.tname))
     else {
-        return score_from_counts_only(rec, threshold_bits);
+        return score_counts_only_raw(rec.matches, rec.aln_len, rec.cigar, threshold_bits);
     };
     let reject_corrupt_cigar = ScoreResult {
         mdl_bits: 0.0,
         nonrepeat_bp: 0,
         threshold_bits,
     };
-    let Some(cigar_iter) = rec.cigar_ops() else {
-        return score_from_counts_only(rec, threshold_bits);
+    let Some(cigar_str) = rec.cigar else {
+        return score_counts_only_raw(rec.matches, rec.aln_len, rec.cigar, threshold_bits);
     };
+    let cigar_iter = CigarIter::new(cigar_str);
     let (Some(q_lo), Some(q_hi), Some(t_lo), Some(t_hi)) = (
         q_off.checked_add(rec.qstart),
         q_off.checked_add(rec.qend),
@@ -589,138 +622,9 @@ pub(super) fn base_floor_from_lens(qlen: usize, tlen: usize) -> f64 {
     (KARLIN_MDL_COEFF * search_space_bits).max(10.0)
 }
 
-fn base_floor_for_record(rec: &PafRecord) -> f64 {
+#[cfg(test)]
+pub(super) fn base_floor_for_record(rec: &PafRecord) -> f64 {
     base_floor_from_lens(rec.qlen, rec.tlen)
-}
-
-type CrcCache = HashMap<String, HashMap<String, f64>>;
-
-#[allow(clippy::too_many_arguments)]
-fn flush_paf_batch(
-    batch: &mut Vec<PafRecord>,
-    cfg: &PafFilterConfig,
-    q_map: Option<&HashMap<String, IndexedSeq>>,
-    t_ref: Option<&HashMap<String, IndexedSeq>>,
-    crc_cache: &mut CrcCache,
-    net_buf: &mut Vec<(PafRecord, ScoreResult)>,
-    out: &mut crate::io_util::TextWriter,
-    stats: &mut PafFilterStats,
-) -> Result<()> {
-    if batch.is_empty() {
-        return Ok(());
-    }
-    if cfg.min_bits_override.is_none()
-        && cfg.crc_n_cal > 0
-        && let (Some(qm), Some(tm)) = (q_map, t_ref)
-    {
-        let mut missing: Vec<(String, String, f64)> = Vec::new();
-        let mut seen: HashSet<(&str, &str)> = HashSet::new();
-        for rec in batch.iter() {
-            let cached = crc_cache
-                .get(rec.qname.as_str())
-                .is_some_and(|m| m.contains_key(rec.tname.as_str()));
-            if !cached
-                && seen.insert((rec.qname.as_str(), rec.tname.as_str()))
-                && lookup_contig(qm, &rec.qname).is_some()
-                && lookup_contig(tm, &rec.tname).is_some()
-            {
-                missing.push((
-                    rec.qname.clone(),
-                    rec.tname.clone(),
-                    base_floor_for_record(rec),
-                ));
-            }
-        }
-        if !missing.is_empty() {
-            let computed: Vec<(String, String, f64)> = missing
-                .into_par_iter()
-                .filter_map(|(qn, tn, base_floor)| {
-                    let (qs, _) = lookup_contig(qm, &qn)?;
-                    let (ts, _) = lookup_contig(tm, &tn)?;
-                    let val = calibrate_paf_operator_crc(
-                        qs,
-                        ts,
-                        cfg.crc_n_cal,
-                        cfg.crc_alpha,
-                        base_floor,
-                    );
-                    Some((qn, tn, val))
-                })
-                .collect();
-            for (qn, tn, val) in computed {
-                crc_cache.entry(qn).or_default().insert(tn, val);
-            }
-        }
-    }
-
-    let score_one = |rec: &PafRecord| -> ScoreResult {
-        let base_floor = base_floor_for_record(rec);
-        let mut threshold_bits = cfg.min_bits_override.unwrap_or(base_floor);
-        if cfg.min_bits_override.is_none()
-            && cfg.crc_n_cal > 0
-            && let Some(&crc_floor) = crc_cache
-                .get(rec.qname.as_str())
-                .and_then(|m| m.get(rec.tname.as_str()))
-        {
-            threshold_bits = threshold_bits.max(crc_floor);
-        }
-        score_paf_record_with_floor(rec, q_map, t_ref, threshold_bits)
-    };
-
-    // In sequence-free counts-only mode, each record scores in ~15 ns, so run inline to avoid
-    // Rayon thread-pool dispatch/spin overhead and per-batch Vec<ScoreResult> allocation.
-    if q_map.is_none() && t_ref.is_none() {
-        for rec in batch.drain(..) {
-            let res = score_one(&rec);
-            emit_or_buffer_paf_record(rec, res, cfg, net_buf, out, stats)?;
-        }
-        return Ok(());
-    }
-
-    let scores: Vec<ScoreResult> = batch.par_iter().map(score_one).collect();
-    for (rec, res) in batch.drain(..).zip(scores) {
-        emit_or_buffer_paf_record(rec, res, cfg, net_buf, out, stats)?;
-    }
-    Ok(())
-}
-
-fn emit_or_buffer_paf_record(
-    rec: PafRecord,
-    res: ScoreResult,
-    cfg: &PafFilterConfig,
-    net_buf: &mut Vec<(PafRecord, ScoreResult)>,
-    out: &mut crate::io_util::TextWriter,
-    stats: &mut PafFilterStats,
-) -> Result<()> {
-    let pass_len = rec.aln_len >= cfg.min_aln_len && res.nonrepeat_bp >= cfg.min_nonrepeat_bp;
-    let pass_mdl = res.mdl_bits >= res.threshold_bits;
-    let pass = pass_len && pass_mdl;
-
-    if !pass {
-        if pass_len {
-            stats.filtered_mdl += 1;
-        } else {
-            stats.filtered_len += 1;
-        }
-    }
-
-    if cfg.max_occ.is_some() {
-        if pass {
-            net_buf.push((rec, res));
-        } else if cfg.keep_all {
-            rec.write_line_with_mdl(out, res.mdl_bits, 1)?;
-        }
-        return Ok(());
-    }
-
-    if pass || cfg.keep_all {
-        if pass {
-            stats.kept += 1;
-        }
-        let hb = u8::from(!pass);
-        rec.write_line_with_mdl(out, res.mdl_bits, hb)?;
-    }
-    Ok(())
 }
 
 /// Stream, score, filter, and optionally net a PAF file according to `cfg`.
@@ -728,10 +632,6 @@ fn emit_or_buffer_paf_record(
 /// # Errors
 /// Returns an error if reading inputs or writing the filtered PAF fails.
 pub fn run_paf_filter(cfg: &PafFilterConfig) -> Result<PafFilterStats> {
-    const BATCH_SIZE: usize = 1024;
-    if cfg.query_fa.is_none() && cfg.target_fa.is_none() {
-        return fast_counts::run_paf_filter_counts_only(cfg);
-    }
     let q_map = cfg.query_fa.as_deref().map(load_fasta_map).transpose()?;
     let same_fa = cfg.target_fa.is_some() && cfg.target_fa.as_deref() == cfg.query_fa.as_deref();
     let t_map = match cfg.target_fa.as_deref() {
@@ -744,55 +644,5 @@ pub fn run_paf_filter(cfg: &PafFilterConfig) -> Result<PafFilterStats> {
     } else {
         t_map.as_ref()
     };
-
-    let mut out = open_text_writer(cfg.out_path.as_deref())?;
-    let mut stats = PafFilterStats::default();
-    let mut net_buf: Vec<(PafRecord, ScoreResult)> = Vec::new();
-    let mut crc_cache: CrcCache = HashMap::new();
-    let mut batch: Vec<PafRecord> = Vec::with_capacity(BATCH_SIZE);
-
-    stream_paf_records(&cfg.paf_path, |rec| {
-        stats.total += 1;
-        batch.push(rec);
-        if batch.len() >= BATCH_SIZE {
-            flush_paf_batch(
-                &mut batch,
-                cfg,
-                q_map.as_ref(),
-                t_ref,
-                &mut crc_cache,
-                &mut net_buf,
-                &mut out,
-                &mut stats,
-            )?;
-        }
-        Ok(ControlFlow::Continue(()))
-    })?;
-    flush_paf_batch(
-        &mut batch,
-        cfg,
-        q_map.as_ref(),
-        t_ref,
-        &mut crc_cache,
-        &mut net_buf,
-        &mut out,
-        &mut stats,
-    )?;
-
-    if let Some(k) = cfg.max_occ {
-        let (netted, dropped) =
-            net::net_top_k_partition_opts(net_buf, k, cfg.net_score, cfg.keep_all);
-        stats.kept = netted.len();
-        for (rec, res) in netted {
-            rec.write_line_with_mdl(&mut out, res.mdl_bits, 0)?;
-        }
-        if cfg.keep_all {
-            for (rec, res) in dropped {
-                rec.write_line_with_mdl(&mut out, res.mdl_bits, 1)?;
-            }
-        }
-    }
-
-    out.finish()?;
-    Ok(stats)
+    fast_counts::run_paf_filter_streaming(cfg, q_map.as_ref(), t_ref)
 }

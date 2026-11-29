@@ -311,13 +311,10 @@ fn cmd_from_maf(args: &[String]) -> Result<()> {
     let t0 = Instant::now();
     let mut maf_path: Option<String> = None;
     let mut out_path: Option<String> = None;
-    let mut i = 2usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--out" | "-o" => {
-                out_path = Some(args.get(i + 1).context("missing value for --out")?.clone());
-                i += 2;
-            }
+    let mut cur = horizon_aligner::io_util::ArgCursor::new(&args[2..]);
+    while let Some(flag) = cur.next_flag() {
+        match flag {
+            "--out" | "-o" => out_path = Some(cur.owned("--out")?),
             other if other.starts_with('-') && other != "-" => {
                 bail!("unknown flag in from-maf: {other}");
             }
@@ -327,7 +324,6 @@ fn cmd_from_maf(args: &[String]) -> Result<()> {
                     "from-maf accepts only one <in.maf[.gz]|-> argument, got extra `{other}`"
                 );
                 maf_path = Some(other.to_owned());
-                i += 1;
             }
         }
     }
@@ -359,43 +355,20 @@ fn cmd_rgfa(args: &[String]) -> Result<()> {
     let mut min_sv_bp = 50usize;
     let mut respect_softmask = false;
     let mut threads: Option<usize> = None;
-    let mut i = 2usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--ref" => {
-                ref_fa = Some(args.get(i + 1).context("missing value for --ref")?.clone());
-                i += 2;
-            }
-            "--query" | "-q" => {
-                query_fas.push(
-                    args.get(i + 1)
-                        .context("missing value for --query")?
-                        .clone(),
-                );
-                i += 2;
-            }
+    let mut cur = horizon_aligner::io_util::ArgCursor::new(&args[2..]);
+    while let Some(flag) = cur.next_flag() {
+        match flag {
+            "--ref" => ref_fa = Some(cur.owned("--ref")?),
+            "--query" | "-q" => query_fas.push(cur.owned("--query")?),
             "--min-sv-bp" => {
-                min_sv_bp = args
-                    .get(i + 1)
-                    .context("missing value for --min-sv-bp")?
-                    .parse()
-                    .context("parsing --min-sv-bp")?;
+                min_sv_bp = cur.parse("--min-sv-bp")?;
                 anyhow::ensure!(min_sv_bp >= 1, "--min-sv-bp must be >= 1 (got {min_sv_bp})");
-                i += 2;
             }
-            "--respect-softmask" => {
-                respect_softmask = true;
-                i += 1;
-            }
+            "--respect-softmask" => respect_softmask = true,
             "-t" | "--threads" => {
-                let raw = args.get(i + 1).context("missing value for --threads")?;
-                threads = Some(horizon_aligner::parse_threads_arg(raw)?);
-                i += 2;
+                threads = Some(horizon_aligner::parse_threads_arg(cur.value("--threads")?)?);
             }
-            "--out" | "-o" => {
-                out_path = Some(args.get(i + 1).context("missing value for --out")?.clone());
-                i += 2;
-            }
+            "--out" | "-o" => out_path = Some(cur.owned("--out")?),
             other => bail!("unknown flag in rgfa: {other}"),
         }
     }
@@ -468,47 +441,34 @@ fn main() -> Result<()> {
             let mut gfa_path: Option<&str> = None;
             let mut max_bp = None;
             let mut specs = Vec::new();
-            let mut i = 2;
-            while i < args.len() {
-                if args[i] == "--max-bp" {
-                    let val = args
-                        .get(i + 1)
-                        .ok_or_else(|| anyhow::anyhow!("missing value for --max-bp"))?;
-                    max_bp = Some(val.parse().context("parsing --max-bp")?);
-                    i += 2;
+            let mut cur = horizon_aligner::io_util::ArgCursor::new(&args[2..]);
+            while let Some(arg) = cur.next_flag() {
+                if arg == "--max-bp" {
+                    max_bp = Some(cur.parse("--max-bp")?);
                     continue;
                 }
-                if args[i].starts_with('-') && args[i] != "-" {
-                    bail!("unknown flag in extract: {}", args[i]);
+                if arg.starts_with('-') && arg != "-" {
+                    bail!("unknown flag in extract: {arg}");
                 }
                 if gfa_path.is_none() {
-                    gfa_path = Some(&args[i]);
-                    i += 1;
+                    gfa_path = Some(arg);
                     continue;
                 }
-                let Some((sample_prefix, rest)) = args[i].split_once(':') else {
-                    bail!(
-                        "extract spec must be sample_prefix:seq_id:out.fa, got {}",
-                        args[i]
-                    );
+                let Some((sample_prefix, rest)) = arg.split_once(':') else {
+                    bail!("extract spec must be sample_prefix:seq_id:out.fa, got {arg}");
                 };
                 let Some((seq_id, out_fa)) = rest.rsplit_once(':') else {
-                    bail!(
-                        "extract spec must be sample_prefix:seq_id:out.fa, got {}",
-                        args[i]
-                    );
+                    bail!("extract spec must be sample_prefix:seq_id:out.fa, got {arg}");
                 };
                 anyhow::ensure!(
                     !sample_prefix.is_empty() && !seq_id.is_empty() && !out_fa.is_empty(),
-                    "extract spec fields must be non-empty (sample_prefix:seq_id:out.fa), got {}",
-                    args[i]
+                    "extract spec fields must be non-empty (sample_prefix:seq_id:out.fa), got {arg}"
                 );
                 specs.push(ExtractSpec {
                     sample_prefix: sample_prefix.to_string(),
                     seq_id: seq_id.to_string(),
                     out_fa: out_fa.to_string(),
                 });
-                i += 1;
             }
             let gfa_path = gfa_path
                 .ok_or_else(|| anyhow::anyhow!("missing <file.gfa> argument for extract"))?;

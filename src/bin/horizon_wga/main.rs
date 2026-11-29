@@ -73,9 +73,9 @@ fn parse_args() -> Result<Option<CliArgs>> {
     let mut min_fallback_cov = None;
     let mut hsp_threshold = None;
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
+    let mut cur = horizon_aligner::io_util::ArgCursor::new(&args);
+    while let Some(flag) = cur.next_flag() {
+        match flag {
             "-h" | "--help" => {
                 println!("{WGA_USAGE}");
                 return Ok(None);
@@ -84,134 +84,38 @@ fn parse_args() -> Result<Option<CliArgs>> {
                 println!("horizon_wga {}", env!("CARGO_PKG_VERSION"));
                 return Ok(None);
             }
-            "--maf" => {
-                maf_out = Some(PathBuf::from(
-                    args.get(i + 1).context("missing value for --maf")?,
-                ));
-                i += 2;
-            }
-            "--gfa" => {
-                gfa_out = Some(PathBuf::from(
-                    args.get(i + 1).context("missing value for --gfa")?,
-                ));
-                i += 2;
-            }
-            "--paf" => {
-                paf_out = Some(PathBuf::from(
-                    args.get(i + 1).context("missing value for --paf")?,
-                ));
-                i += 2;
-            }
-            "--chain" => {
-                chain_out = Some(PathBuf::from(
-                    args.get(i + 1).context("missing value for --chain")?,
-                ));
-                i += 2;
-            }
-            "--net" => {
-                net_out = Some(PathBuf::from(
-                    args.get(i + 1).context("missing value for --net")?,
-                ));
-                i += 2;
-            }
-            "-t" | "--threads" => {
-                let raw = args.get(i + 1).context("missing value for --threads")?;
-                threads = Some(parse_threads_arg(raw)?);
-                i += 2;
-            }
-            "--min-shared-seeds" => {
-                min_shared_seeds = args
-                    .get(i + 1)
-                    .context("missing value for --min-shared-seeds")?
-                    .parse()
-                    .context("parsing --min-shared-seeds")?;
-                i += 2;
-            }
-            "--min-top-lcb" => {
-                min_top_lcb = args
-                    .get(i + 1)
-                    .context("missing value for --min-top-lcb")?
-                    .parse()
-                    .context("parsing --min-top-lcb")?;
-                i += 2;
-            }
-            "--top-k" => {
-                top_k = args
-                    .get(i + 1)
-                    .context("missing value for --top-k")?
-                    .parse()
-                    .context("parsing --top-k")?;
-                i += 2;
-            }
-            "--resolve-dups" => {
-                resolve_dups = true;
-                i += 1;
-            }
-            "--one-to-one" => {
-                one_to_one = true;
-                i += 1;
-            }
-            "--rbest" => {
-                top_k = 1;
-                i += 1;
-            }
-            "--respect-softmask" => {
-                respect_softmask = true;
-                i += 1;
-            }
-            "--tantan" => {
-                use_tantan = true;
-                i += 1;
-            }
-            "--train-hmm" => {
-                train_hmm = true;
-                i += 1;
-            }
-            "--ry-seeds" => {
-                use_ry_seeds = true;
-                i += 1;
-            }
-            "--no-ry-seeds" => {
-                use_ry_seeds = false;
-                i += 1;
-            }
-            "--no-aa5" => {
-                use_aa5 = false;
-                i += 1;
-            }
+            "--maf" => maf_out = Some(PathBuf::from(cur.value("--maf")?)),
+            "--gfa" => gfa_out = Some(PathBuf::from(cur.value("--gfa")?)),
+            "--paf" => paf_out = Some(PathBuf::from(cur.value("--paf")?)),
+            "--chain" => chain_out = Some(PathBuf::from(cur.value("--chain")?)),
+            "--net" => net_out = Some(PathBuf::from(cur.value("--net")?)),
+            "-t" | "--threads" => threads = Some(parse_threads_arg(cur.value("--threads")?)?),
+            "--min-shared-seeds" => min_shared_seeds = cur.parse("--min-shared-seeds")?,
+            "--min-top-lcb" => min_top_lcb = cur.parse("--min-top-lcb")?,
+            "--top-k" => top_k = cur.parse("--top-k")?,
+            "--resolve-dups" => resolve_dups = true,
+            "--one-to-one" => one_to_one = true,
+            "--rbest" => top_k = 1,
+            "--respect-softmask" => respect_softmask = true,
+            "--tantan" => use_tantan = true,
+            "--train-hmm" => train_hmm = true,
+            "--ry-seeds" => use_ry_seeds = true,
+            "--no-ry-seeds" => use_ry_seeds = false,
+            "--no-aa5" => use_aa5 = false,
             "--min-fallback-cov" => {
-                let raw = args
-                    .get(i + 1)
-                    .context("missing value for --min-fallback-cov")?;
-                min_fallback_cov = Some(horizon_aligner::parse_min_fallback_cov_arg(raw)?);
-                i += 2;
+                min_fallback_cov = Some(horizon_aligner::parse_min_fallback_cov_arg(
+                    cur.value("--min-fallback-cov")?,
+                )?);
             }
             "--hsp-threshold" => {
-                let raw = args
-                    .get(i + 1)
-                    .context("missing value for --hsp-threshold")?;
-                hsp_threshold = Some(horizon_aligner::parse_hsp_threshold_arg(raw)?);
-                i += 2;
+                hsp_threshold = Some(horizon_aligner::parse_hsp_threshold_arg(
+                    cur.value("--hsp-threshold")?,
+                )?);
             }
-            "--hal-info" => {
-                hal_info = Some(PathBuf::from(
-                    args.get(i + 1).context("missing value for --hal-info")?,
-                ));
-                i += 2;
-            }
-            "--graph" => {
-                graph_path = Some(PathBuf::from(
-                    args.get(i + 1).context("missing value for --graph")?,
-                ));
-                i += 2;
-            }
-            other if other.starts_with('-') => {
-                bail!("unknown flag '{other}'");
-            }
-            _ => {
-                pos.push(args[i].clone());
-                i += 1;
-            }
+            "--hal-info" => hal_info = Some(PathBuf::from(cur.value("--hal-info")?)),
+            "--graph" => graph_path = Some(PathBuf::from(cur.value("--graph")?)),
+            other if other.starts_with('-') => bail!("unknown flag '{other}'"),
+            other => pos.push(other.to_owned()),
         }
     }
 
