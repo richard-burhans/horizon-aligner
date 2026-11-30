@@ -78,7 +78,8 @@ horizon tba --progressive-ancestors --ancestral-model ml --variation-gfa --hal -
 - [Technical Manual](docs/manual.md) — Processing stages, MDL/BOCPD theory, and CLI usage for all 13 suite binaries.
 - [Architecture Map](ARCHITECTURE.md) & [ADRs](docs/decisions/) — Tier map, module contracts, dependency flow, and architecture decision records (`ADR-001`–`ADR-012`).
 - [Pangenome Suite](docs/PANGENOME_SUITE.md) — Design and contracts of `horizon_gfa`, `horizon_lift`, `horizon_clean`, `horizon_resolve`, `horizon_filter`, `horizon_locus`, and `horizon_wga --graph`.
+- [Changelog](CHANGELOG.md) — Release notes and milestone history.
 
 ## License & Citation
 
-Released under the [MIT License](LICENSE). See [CITATION.cff](CITATION.cff) for citation metadata.
+Released under the [MIT License](LICENSE). See [CITATION.cff](CITATION.cff) and [.zenodo.json](.zenodo.json) for citation metadata.
